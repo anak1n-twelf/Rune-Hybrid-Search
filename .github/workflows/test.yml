@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Server and model tests
+        run: node --test hybrid-search/test/
+      - name: UI tests
+        run: node hybrid-search/test/ui.test.js
+      - name: Offline update and rollback
+        shell: pwsh
+        run: ./dev/test-update.ps1

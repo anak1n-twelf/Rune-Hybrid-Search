@@ -1,0 +1,5 @@
+id = "hybrid-search"
+name = "Hybrid Search"
+version = "0.1.0"
+contract = "1.13"
+description = "Routes web search through a configurable fallback chain and enriches results with page content in OpenCode Rune."

@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0 — 2026-12-13
+
+First release: configurable web search for OpenCode Rune, in two halves that communicate only through
+`config.json`, `secrets.json` and `last.json` in `~/.config/opencode/hybrid-search/`.
+
+- **Rune settings page** (**Settings › Hybrid Search**): status row (active, or a warning when the server component is
+  not detected), mode picker, ordered search-provider and extractor lists with on/off switches and move up/down,
+  masked key fields that are never shown again, and a test search.
+- **Server component** registering the `hybrid` router provider and a local `brave` provider, and setting `hybrid`
+  as the default websearch provider. The router reads `config.json` on every search, so settings changes apply
+  without restarting anything.
+- **Three modes:** hybrid (fallback chain, then page-content enrichment of the first URLs), fallback chain (first
+  provider that returns results, snippets only) and single provider.
+- **Providers:** the built-in OpenCode search providers (Exa, Tavily, TinyFish, Parallel, Firecrawl, Claude Agent)
+  reused through `ctx.websearch.query` with their keyless modes where they have one; Brave Search added directly
+  (key required, with `pd`/`pw`/`pm` freshness hints derived from the query); extractors Firecrawl (key), Jina Reader
+  (no key, 20 RPM), Tavily Extract (keyless mode available) and TinyFetch (key).
+- **Keys:** environment variables win over `secrets.json`; the settings page writes the file over stdin with
+  user-only permissions and never reads a value back.
+- **Privacy:** `last.json` stores only ids, timings, lengths and counts — never the query or result URLs.
+- **Tested live** on Rune `0.0.0-dev-1441` (2026-12-13): hybrid Brave + Firecrawl, 8 results in 3.8 s; fallback chain
+  with keyless Tavily, 1.2 s; single provider Exa without a key, 0.5 s; hybrid Exa + Jina without a key, 6.3 s.
+- Tests: `node --test hybrid-search/test/` and `node hybrid-search/test/ui.test.js`, with mocked fetch and host
+  services — no real network, no real home directory, no real keys.

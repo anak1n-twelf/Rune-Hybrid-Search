@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in Hybrid Search does not work as described.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please keep it reproducible and free of personal data.
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Hybrid Search version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: rune-version
+    attributes:
+      label: OpenCode Rune version
+      placeholder: "The build shown in Rune Settings"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, what happened, and the steps that reproduce it. Say which mode (hybrid, fallback chain, single provider) and which providers were enabled — but do not paste the query itself.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: Paste only the lines around the problem. Remove queries, result URLs, session ids, key values and personal paths.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed queries, result URLs, credentials, secrets.json contents and personal paths from this report.
+          required: true
