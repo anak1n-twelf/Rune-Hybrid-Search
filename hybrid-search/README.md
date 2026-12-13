@@ -312,7 +312,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 There is no build step. Run the tests from the repository root:
 
 ```powershell
-node --test hybrid-search/test/
+node --test "hybrid-search/test/*.test.js"
 node hybrid-search/test/ui.test.js
 ```
 

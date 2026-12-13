@@ -15,7 +15,7 @@ distributed under that license, and that you have the rights needed to submit it
   directory; the server tests point `HYBRID_SEARCH_DIR` at a folder they create):
 
   ```powershell
-  node --test hybrid-search/test/
+  node --test "hybrid-search/test/*.test.js"
   node hybrid-search/test/ui.test.js
   ```
 

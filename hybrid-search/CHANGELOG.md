@@ -22,5 +22,5 @@ First release: configurable web search for OpenCode Rune, in two halves that com
 - **Privacy:** `last.json` stores only ids, timings, lengths and counts — never the query or result URLs.
 - **Tested live** on Rune `0.0.0-dev-1441` (2026-12-13): hybrid Brave + Firecrawl, 8 results in 3.8 s; fallback chain
   with keyless Tavily, 1.2 s; single provider Exa without a key, 0.5 s; hybrid Exa + Jina without a key, 6.3 s.
-- Tests: `node --test hybrid-search/test/` and `node hybrid-search/test/ui.test.js`, with mocked fetch and host
+- Tests: `node --test "hybrid-search/test/*.test.js"` and `node hybrid-search/test/ui.test.js`, with mocked fetch and host
   services — no real network, no real home directory, no real keys.

@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: "22"
       - name: Server and model tests
-        run: node --test hybrid-search/test/
+        run: node --test "hybrid-search/test/*.test.js"
       - name: UI tests
         run: node hybrid-search/test/ui.test.js
       - name: Offline update and rollback

@@ -2,7 +2,7 @@
 
 ## Test plan
 
-- [ ] `node --test hybrid-search/test/` passes
+- [ ] `node --test "hybrid-search/test/*.test.js"` passes
 - [ ] `node hybrid-search/test/ui.test.js` passes
 - [ ] Loaded the Rune half in OpenCode Rune and looked at the screen I changed
 - [ ] If the server component changed: ran a real search through the `hybrid` provider

@@ -26,7 +26,7 @@ require() {
 
 # 1. Behavioural tests: server/model tests under node --test, then the UI checks with their own runner.
 #    Both mock the network and host services and point HYBRID_SEARCH_DIR at a folder they create.
-node --test "$plugin_dir/test/"
+node --test "$plugin_dir"/test/*.test.js
 node "$plugin_dir/test/ui.test.js"
 
 # 2. Manifest: this plugin, this version, this contract.

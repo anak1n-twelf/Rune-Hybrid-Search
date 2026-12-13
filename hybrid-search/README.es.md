@@ -309,7 +309,7 @@ conteos. No hay telemetría. Detalle completo: [PRIVACY.md](PRIVACY.md).
 No hay paso de build. Ejecuta las pruebas desde la raíz del repo:
 
 ```powershell
-node --test hybrid-search/test/
+node --test "hybrid-search/test/*.test.js"
 node hybrid-search/test/ui.test.js
 ```
 

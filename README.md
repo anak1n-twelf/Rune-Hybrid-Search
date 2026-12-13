@@ -295,7 +295,7 @@ query and no URLs — only ids, timings, lengths and counts. There is no telemet
 ## Development
 
 ```powershell
-node --test hybrid-search/test/
+node --test "hybrid-search/test/*.test.js"
 node hybrid-search/test/ui.test.js
 ```
 
