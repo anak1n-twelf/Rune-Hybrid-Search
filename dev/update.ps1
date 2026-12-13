@@ -119,7 +119,14 @@ try {
     New-Item -ItemType Directory -Force $parent | Out-Null
     Copy-Item -LiteralPath $part.Source -Destination $part.Stage -Recurse
     foreach ($file in Get-ChildItem -LiteralPath $part.Source -File -Recurse -Force) {
-      $relative = $file.FullName.Substring($part.Source.Length + 1)
+      # Windows may expand an 8.3 TEMP alias when enumerating files.
+      $relative = $file.Name
+      $dir = $file.Directory
+      while ($dir -and $dir.Name -ne (Split-Path $part.Source -Leaf)) {
+        $relative = Join-Path $dir.Name $relative
+        $dir = $dir.Parent
+      }
+      if (-not $dir) { throw "Cannot resolve staged path for $relative" }
       $copy = Join-Path $part.Stage $relative
       if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
         throw "Staged file mismatch: $relative"
