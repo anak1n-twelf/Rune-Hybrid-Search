@@ -13,6 +13,8 @@ const TAVILY_EXTRACT = "https://api.tavily.com/extract"
 const TINYFETCH_ENDPOINT = "https://api.fetch.tinyfish.ai"
 
 export const SEARCH_TIMEOUT_MS = 25000
+export const DEFAULT_QUOTA_COOLDOWN_MS = 60 * 60 * 1000
+const COOLDOWN_FILE = "cooldowns.json"
 
 const ALLOWED_KEYS = new Set([
   "BRAVE_SEARCH_API_KEY",
@@ -221,7 +223,14 @@ async function braveSearchWith(query, signal, count = 8, fetchImpl) {
     headers: { accept: "application/json", "x-subscription-token": key },
     signal,
   })
-  if (!responseOk(response)) throw new Error(`Brave Search HTTP ${response.status}`)
+  if (!responseOk(response)) {
+    const error = new Error(`Brave Search HTTP ${response.status}`)
+    error.provider = "brave"
+    error.status = typeof response?.status === "number" ? response.status : undefined
+    try { error.headers = response.headers } catch { /* ignore */ }
+    error.bodyText = await readErrorBody(response)
+    throw error
+  }
   const payload = await response.json()
   return normalizeBraveRows(Array.isArray(payload?.web?.results) ? payload.web.results : [])
 }
@@ -230,12 +239,214 @@ export async function braveSearch(query, signal, count = 8) {
   return braveSearchWith(query, signal, count, undefined)
 }
 
+// --- quota exhaustion cooldowns ---
+
+async function readErrorBody(response) {
+  try {
+    if (typeof response?.text === "function") {
+      const text = await response.text()
+      return typeof text === "string" ? text.slice(0, 4000) : undefined
+    }
+    if (typeof response?.json === "function") {
+      const payload = await response.json()
+      return payload === undefined ? undefined : JSON.stringify(payload).slice(0, 4000)
+    }
+  } catch { /* ignore */ }
+  return undefined
+}
+
+function failureFromResponse(response, bodyText) {
+  return {
+    ...(typeof response?.status === "number" ? { status: response.status } : {}),
+    ...(typeof bodyText === "string" && bodyText.length > 0 ? { bodyText } : {}),
+    ...(response?.headers ? { headers: response.headers } : {}),
+  }
+}
+
+function failureFromError(err) {
+  if (!err) return {}
+  if (typeof err === "string") return { message: err }
+  const message = typeof err.message === "string" ? err.message : String(err)
+  const bodyText = typeof err.bodyText === "string"
+    ? err.bodyText
+    : typeof err.body === "string" ? err.body : undefined
+  return {
+    message,
+    ...(Number.isFinite(err.status) ? { status: err.status } : {}),
+    ...(typeof bodyText === "string" && bodyText.length > 0 ? { bodyText } : {}),
+    ...(err.headers ? { headers: err.headers } : {}),
+    ...(typeof err.code === "string" ? { code: err.code } : {}),
+  }
+}
+
+function headerValue(headers, name) {
+  try {
+    if (typeof headers?.get === "function") {
+      const value = headers.get(name)
+      if (value !== null && value !== undefined) return value
+    }
+    if (headers && typeof headers === "object") {
+      const key = Object.keys(headers).find((k) => k.toLowerCase() === String(name).toLowerCase())
+      if (key) return headers[key]
+    }
+  } catch { /* ignore */ }
+  return undefined
+}
+
+function parseRenewalText(text, now) {
+  if (typeof text !== "string" || text.length === 0) return undefined
+  const isoPattern = "(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2}))"
+  const fieldRe = new RegExp("(?:resets?_?at|resetAt|renew(?:al|s)?(?:_?at|_?date)?|billingPeriodEnd|currentPeriodEnd|nextReset)[\"']?\\s*[:=]?\\s*[\"']?" + isoPattern, "ig")
+  let match
+  while ((match = fieldRe.exec(text)) !== null) {
+    const ms = Date.parse(match[1])
+    if (Number.isFinite(ms) && ms > now) return ms
+  }
+  const nearRe = new RegExp("(?:reset|renew|period|quota)[^\\n]{0,80}?" + isoPattern, "ig")
+  while ((match = nearRe.exec(text)) !== null) {
+    const ms = Date.parse(match[1])
+    if (Number.isFinite(ms) && ms > now) return ms
+  }
+  const epochRe = /(?:resets?_?at|resetAt|renewal(?:At|_at|Date)?|billingPeriodEnd|currentPeriodEnd|nextReset)["']?\s*[:=]\s*["']?(\d{13})\b/ig
+  while ((match = epochRe.exec(text)) !== null) {
+    const ms = Number(match[1])
+    if (Number.isFinite(ms) && ms > now) return ms
+  }
+  return undefined
+}
+
+function parseBraveReset(headers, now) {
+  const raw = headerValue(headers, "x-ratelimit-reset")
+  if (raw === undefined || raw === null) return undefined
+  const values = String(raw).split(",")
+    .map((part) => Number(part.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+  if (values.length === 0) return undefined
+  // Brave sends one reset per rate window (e.g. 1 second and 31 days); the renewal is the longest one.
+  return now + Math.max(...values) * 1000
+}
+
+function parseRetryAfter(headers, now) {
+  const raw = headerValue(headers, "retry-after")
+  if (raw === undefined || raw === null) return undefined
+  const text = String(raw).trim()
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text)
+    // Only long Retry-After values can represent a quota renewal; short ones are rate limits.
+    if (seconds >= 3600) return now + seconds * 1000
+    return undefined
+  }
+  const ms = Date.parse(text)
+  return Number.isFinite(ms) && ms > now ? ms : undefined
+}
+
+const QUOTA_TEXT_RE = /insufficient[_\s-]*credits?|not\s+enough\s+credits?|out\s+of\s+credits?|no\s+credits?\s+(?:left|remaining)|credits?\s+(?:exhausted|depleted|exceeded|ran\s+out|run\s+out)|credit\s+balance|payment\s+required|quota[_\s-]*(?:exceeded|exhausted|limited|depleted|reached)|quota_limited|usage\s+limit|plan\s+limit|billing\s+limit|free\s+(?:usage|tier)\s+limit|(?:usage|plan|monthly|daily|credit|quota|billing)\s+limit\s+reached/i
+
+function inferStatus(text) {
+  if (typeof text !== "string" || text.length === 0) return undefined
+  const explicit = /\bHTTP\s*(\d{3})\b/i.exec(text)
+  if (explicit) return Number(explicit[1])
+  const code = /\b(402|429|432|433|434)\b/.exec(text)
+  if (code) return Number(code[1])
+  if (/payment\s+required/i.test(text)) return 402
+  return undefined
+}
+
+function quotaReason(text, status) {
+  const code = /"(?:code|error_code|errorCode)"\s*:\s*"([A-Za-z0-9_.-]{1,64})"/i.exec(text || "")
+  if (code) return code[1]
+  if (Number.isFinite(status)) return `HTTP ${status}`
+  return "quota exhausted"
+}
+
+// Returns { id, until, reason, status?, recordedAt } when the failure is quota/credit exhaustion.
+// Plain rate limits, timeouts, auth errors and server errors return null and are not cached.
+export function classifyQuotaExhaustion(id, failure, now = Date.now()) {
+  if (!isRecord(failure)) return null
+  const text = [failure.message, failure.bodyText, failure.code]
+    .filter((part) => typeof part === "string" && part.length > 0)
+    .join("\n")
+  const status = Number.isFinite(failure.status) ? failure.status : inferStatus(text)
+  if (status === 401 || status === 403 || status === 400 || status === 404) return null
+  if (status === 429) {
+    if (!QUOTA_TEXT_RE.test(text)) return null
+  } else if (!(status === 402 || status === 432 || status === 433 || status === 434 || QUOTA_TEXT_RE.test(text))) {
+    return null
+  }
+  let until = parseRenewalText(text, now)
+  if (until === undefined && id === "brave") until = parseBraveReset(failure.headers, now)
+  if (until === undefined) until = parseRetryAfter(failure.headers, now)
+  if (until === undefined) until = now + DEFAULT_QUOTA_COOLDOWN_MS
+  return {
+    id,
+    until,
+    reason: quotaReason(text, status),
+    ...(Number.isFinite(status) ? { status } : {}),
+    recordedAt: now,
+  }
+}
+
+function cooldownsPath() {
+  return join(configDir(), COOLDOWN_FILE)
+}
+
+function cleanCooldownEntry(entry) {
+  const until = Number(entry?.until)
+  if (!isRecord(entry) || !Number.isFinite(until) || until <= 0) return null
+  return {
+    until,
+    ...(typeof entry.reason === "string" && entry.reason ? { reason: entry.reason.slice(0, 80) } : {}),
+    ...(Number.isFinite(entry.status) ? { status: entry.status } : {}),
+    ...(Number.isFinite(entry.recordedAt) ? { recordedAt: entry.recordedAt } : {}),
+  }
+}
+
+export function readCooldowns() {
+  try {
+    const raw = readJson(cooldownsPath())
+    const providers = isRecord(raw?.providers) ? raw.providers : {}
+    const out = {}
+    for (const [id, entry] of Object.entries(providers)) {
+      if (!ID_RE.test(id)) continue
+      const clean = cleanCooldownEntry(entry)
+      if (clean) out[id] = clean
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function writeCooldowns(providers) {
+  try {
+    const dir = configDir()
+    mkdirSync(dir, { recursive: true })
+    const clean = {}
+    for (const [id, entry] of Object.entries(providers ?? {})) {
+      if (!ID_RE.test(id)) continue
+      const cleaned = cleanCooldownEntry(entry)
+      if (cleaned) clean[id] = cleaned
+    }
+    const tmp = join(dir, `cooldowns.${randomUUID()}.tmp`)
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, providers: clean }, null, 2)}\n`, "utf8")
+    renameSync(tmp, cooldownsPath())
+  } catch { /* write errors are ignored */ }
+}
+
+export function activeCooldowns(providers, now = Date.now()) {
+  const active = {}
+  for (const [id, entry] of Object.entries(providers ?? {})) {
+    if (entry && Number.isFinite(entry.until) && entry.until > now) active[id] = entry
+  }
+  return active
+}
+
 // --- extractors: (url, signal, maxChars) -> string | undefined, never throw ---
 
-async function firecrawlExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+async function firecrawlExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
   try {
     const key = apiKey("FIRECRAWL_API_KEY")
-    if (!key) return undefined
+    if (!key) return { text: undefined }
     const f = resolveFetch(fetchImpl)
     const body = JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true })
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -254,31 +465,45 @@ async function firecrawlExtractWith(url, signal, maxChars = 4000, fetchImpl) {
         await sleep(delay)
         continue
       }
-      if (!responseOk(response)) return undefined
+      if (!responseOk(response)) {
+        const bodyText = await readErrorBody(response)
+        return { text: undefined, failure: failureFromResponse(response, bodyText) }
+      }
       const payload = await response.json()
-      return textSlice(payload?.data?.markdown, maxChars)
+      return { text: textSlice(payload?.data?.markdown, maxChars) }
     }
-    return undefined
+    return { text: undefined }
   } catch {
-    return undefined
+    return { text: undefined }
   }
 }
 
-async function jinaExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+async function firecrawlExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+  return (await firecrawlExtractDetailed(url, signal, maxChars, fetchImpl)).text
+}
+
+async function jinaExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
   try {
     const key = apiKey("JINA_API_KEY")
     const headers = { Accept: "application/json" }
     if (key) headers.Authorization = `Bearer ${key}`
     const response = await resolveFetch(fetchImpl)(`${JINA_READER}${url}`, { method: "GET", headers, signal })
-    if (!responseOk(response)) return undefined
+    if (!responseOk(response)) {
+      const bodyText = await readErrorBody(response)
+      return { text: undefined, failure: failureFromResponse(response, bodyText) }
+    }
     const payload = await response.json()
-    return textSlice(payload?.data?.content, maxChars)
+    return { text: textSlice(payload?.data?.content, maxChars) }
   } catch {
-    return undefined
+    return { text: undefined }
   }
 }
 
-async function tavilyExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+async function jinaExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+  return (await jinaExtractDetailed(url, signal, maxChars, fetchImpl)).text
+}
+
+async function tavilyExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
   try {
     const key = apiKey("TAVILY_API_KEY")
     const headers = { "Content-Type": "application/json", Accept: "application/json" }
@@ -290,30 +515,44 @@ async function tavilyExtractWith(url, signal, maxChars = 4000, fetchImpl) {
       body: JSON.stringify({ urls: [url], format: "markdown" }),
       signal,
     })
-    if (!responseOk(response)) return undefined
+    if (!responseOk(response)) {
+      const bodyText = await readErrorBody(response)
+      return { text: undefined, failure: failureFromResponse(response, bodyText) }
+    }
     const payload = await response.json()
-    return textSlice(payload?.results?.[0]?.raw_content, maxChars)
+    return { text: textSlice(payload?.results?.[0]?.raw_content, maxChars) }
   } catch {
-    return undefined
+    return { text: undefined }
   }
 }
 
-async function tinyfetchExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+async function tavilyExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+  return (await tavilyExtractDetailed(url, signal, maxChars, fetchImpl)).text
+}
+
+async function tinyfetchExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
   try {
     const key = apiKey("TINYFISH_API_KEY")
-    if (!key) return undefined
+    if (!key) return { text: undefined }
     const response = await resolveFetch(fetchImpl)(TINYFETCH_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json", "X-API-Key": key },
       body: JSON.stringify({ urls: [url], format: "markdown" }),
       signal,
     })
-    if (!responseOk(response)) return undefined
+    if (!responseOk(response)) {
+      const bodyText = await readErrorBody(response)
+      return { text: undefined, failure: failureFromResponse(response, bodyText) }
+    }
     const payload = await response.json()
-    return textSlice(payload?.results?.[0]?.text, maxChars)
+    return { text: textSlice(payload?.results?.[0]?.text, maxChars) }
   } catch {
-    return undefined
+    return { text: undefined }
   }
+}
+
+async function tinyfetchExtractWith(url, signal, maxChars = 4000, fetchImpl) {
+  return (await tinyfetchExtractDetailed(url, signal, maxChars, fetchImpl)).text
 }
 
 export async function firecrawlExtract(url, signal, maxChars = 4000) {
@@ -353,10 +592,10 @@ export const EXTRACTORS = {
 }
 
 const EXTRACTOR_IMPL = {
-  firecrawl: firecrawlExtractWith,
-  jina: jinaExtractWith,
-  tavily: tavilyExtractWith,
-  tinyfetch: tinyfetchExtractWith,
+  firecrawl: firecrawlExtractDetailed,
+  jina: jinaExtractDetailed,
+  tavily: tavilyExtractDetailed,
+  tinyfetch: tinyfetchExtractDetailed,
 }
 
 // --- result shaping ---
@@ -437,24 +676,29 @@ async function callWithTimeout(factory, ms) {
   return Promise.race([promise, timeoutPromise])
 }
 
-async function enrichRows(rows, cfg, fetchImpl) {
+async function enrichRows(rows, cfg, fetchImpl, options = {}) {
   const attemptsByUrl = rows.map(() => [])
   const limit = Math.min(cfg.enrich, rows.length)
-  const extractors = cfg.extract.filter((e) => e.enabled && EXTRACTOR_IMPL[e.id])
+  const isPaused = typeof options.isPaused === "function" ? options.isPaused : () => false
+  const extractors = cfg.extract.filter((e) => e.enabled && EXTRACTOR_IMPL[e.id] && !isPaused(e.id))
   if (limit <= 0 || extractors.length === 0) return { contents: rows.map(() => undefined), attemptsByUrl }
   // Parallel across URLs; sequential across extractors within each URL.
   const contents = await Promise.all(
     rows.map(async (row, index) => {
       if (index >= limit) return undefined
       for (const entry of extractors) {
-        let text
+        let result
         try {
-          text = await EXTRACTOR_IMPL[entry.id](row.url, timeoutSignal(cfg.timeoutMs), cfg.maxContent, fetchImpl)
+          result = await EXTRACTOR_IMPL[entry.id](row.url, timeoutSignal(cfg.timeoutMs), cfg.maxContent, fetchImpl)
         } catch {
-          text = undefined
+          result = { text: undefined }
         }
+        const text = result?.text
         const ok = typeof text === "string" && text.trim().length > 0
         attemptsByUrl[index].push({ id: entry.id, ok })
+        if (!ok && result?.failure && typeof options.onQuotaFailure === "function") {
+          options.onQuotaFailure(entry.id, result.failure)
+        }
         if (ok) return text.slice(0, cfg.maxContent)
       }
       return undefined
@@ -495,7 +739,22 @@ export function createRouter(options = {}) {
     const q = typeof input?.query === "string" ? input.query.trim() : ""
     if (!q) return []
     const cfg = getConfig()
-    const rows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS), cfg.maxResults, fetchImplOpt)
+    const now = nowFn()
+    const cooldowns = activeCooldowns(readCooldowns(), now)
+    if (cooldowns.brave) {
+      throw new Error(`Brave Search is paused until ${new Date(cooldowns.brave.until).toISOString()} (quota exhausted)`)
+    }
+    let rows
+    try {
+      rows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS), cfg.maxResults, fetchImplOpt)
+    } catch (err) {
+      const quota = classifyQuotaExhaustion("brave", failureFromError(err), nowFn())
+      if (quota) {
+        cooldowns.brave = quota
+        writeCooldowns(activeCooldowns(cooldowns, quota.recordedAt))
+      }
+      throw err
+    }
     return rows
       .map((r) => toIntermediate(r))
       .filter(Boolean)
@@ -515,6 +774,27 @@ export function createRouter(options = {}) {
     let used = null
     let finalRows = []
     let errorMessage = null
+    const cooldowns = activeCooldowns(readCooldowns(), startedAt)
+    const pausedSearch = []
+
+    function isPaused(id) {
+      return Object.prototype.hasOwnProperty.call(cooldowns, id) && cooldowns[id].until > nowFn()
+    }
+
+    function noteSearchPaused(id) {
+      if (!pausedSearch.some((entry) => entry.id === id)) pausedSearch.push({ id, until: cooldowns[id].until })
+    }
+
+    function pauseProvider(id, failure) {
+      const now = nowFn()
+      const quota = classifyQuotaExhaustion(id, failure, now)
+      if (!quota) return false
+      const current = cooldowns[id]
+      // Keep the later renewal when parallel attempts report the same exhausted provider.
+      if (!current || quota.until > current.until) cooldowns[id] = quota
+      writeCooldowns(activeCooldowns(cooldowns, now))
+      return true
+    }
 
     function recordExtract(id, ok) {
       let stat = statById.get(id)
@@ -551,6 +831,7 @@ export function createRouter(options = {}) {
       } catch (err) {
         tried.push({ id, ok: false, ms: nowFn() - t0, count: 0 })
         if (!errorById.has(id)) errorById.set(id, safeReason(err))
+        pauseProvider(id, failureFromError(err))
         return null
       }
     }
@@ -559,6 +840,10 @@ export function createRouter(options = {}) {
       for (const entry of cfg.search) {
         if (!entry.enabled) continue
         if (entry.id === "hybrid") continue // never recurse into ourselves
+        if (isPaused(entry.id)) {
+          noteSearchPaused(entry.id)
+          continue
+        }
         const rows = await runProvider(entry.id)
         if (rows && rows.length > 0) {
           used = entry.id
@@ -572,10 +857,20 @@ export function createRouter(options = {}) {
       if (q.length === 0) {
         finalRows = []
       } else if (cfg.mode === "single" && cfg.single && cfg.single !== "hybrid") {
-        const rows = await runProvider(cfg.single)
+        let rows = null
+        if (isPaused(cfg.single)) {
+          noteSearchPaused(cfg.single)
+        } else {
+          rows = await runProvider(cfg.single)
+          if (rows && rows.length > 0) used = cfg.single
+        }
+        if ((!rows || rows.length === 0) && isPaused(cfg.single)) {
+          // The single provider is out of quota: use the rest of the priority chain until it renews.
+          rows = await runChain()
+        }
         if (rows && rows.length > 0) {
-          used = cfg.single
-          finalRows = rows.slice(0, cfg.maxResults).map((r) => toFinal(r, undefined, cfg.maxContent))
+          const limited = rows.slice(0, cfg.maxResults)
+          finalRows = limited.map((r) => toFinal(r, undefined, cfg.maxContent))
         }
       } else {
         // fallback and hybrid share the chain; single+hybrid/empty lands here too.
@@ -583,7 +878,10 @@ export function createRouter(options = {}) {
         if (rows) {
           const limited = rows.slice(0, cfg.maxResults)
           if (cfg.mode === "hybrid") {
-            const { contents, attemptsByUrl } = await enrichRows(limited, cfg, fetchImpl)
+            const { contents, attemptsByUrl } = await enrichRows(limited, cfg, fetchImpl, {
+              isPaused,
+              onQuotaFailure: (id, failure) => pauseProvider(id, failure),
+            })
             for (const attempts of attemptsByUrl) {
               for (const attempt of attempts) recordExtract(attempt.id, attempt.ok)
             }
@@ -599,6 +897,9 @@ export function createRouter(options = {}) {
         if (tried.length > 0) {
           const details = tried.map((t) => `${t.id}: ${errorById.get(t.id)}`)
           errorMessage = `Hybrid search failed: ${details.join("; ")}`
+        } else if (pausedSearch.length > 0) {
+          const details = pausedSearch.map((entry) => `${entry.id}: quota paused until ${new Date(entry.until).toISOString()}`)
+          errorMessage = `Hybrid search failed: ${details.join("; ")}`
         } else {
           errorMessage = "Hybrid search failed: no search providers enabled"
         }
@@ -611,15 +912,22 @@ export function createRouter(options = {}) {
     }
 
     // Privacy: only lengths, ids, times and counts. Never the query or URLs.
+    const activeNow = activeCooldowns(cooldowns, nowFn())
+    const cooldownList = Object.entries(activeNow).map(([id, entry]) => ({
+      id,
+      until: entry.until,
+      ...(entry.reason ? { reason: entry.reason } : {}),
+    }))
     const last = {
       at: startedAt,
       mode: cfg.mode,
       query_chars: q.length,
       ms: nowFn() - startedAt,
-      search: { used, tried },
+      search: { used, tried, ...(pausedSearch.length > 0 ? { paused: pausedSearch } : {}) },
       extract: extractStats,
       results: finalRows.length,
       error: errorMessage,
+      ...(cooldownList.length > 0 ? { cooldowns: cooldownList } : {}),
     }
     try {
       if (writeLastFn) await writeLastFn(last)

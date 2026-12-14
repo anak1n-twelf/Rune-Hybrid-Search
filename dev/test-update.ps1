@@ -8,7 +8,7 @@ $archive = Join-Path $root "fixture.zip"
 $update = Join-Path $PSScriptRoot "update.ps1"
 function Invoke-RestMethod {
   param($Uri,$Headers)
-  return @{tag_name="v0.1.0"; assets=@(@{name="hybrid-search-0.1.0.zip"; size=100; digest=$digest; browser_download_url="fixture"})}
+  return @{tag_name="v0.2.0"; assets=@(@{name="hybrid-search-0.2.0.zip"; size=100; digest=$digest; browser_download_url="fixture"})}
 }
 function Invoke-WebRequest {
   param($Uri,$Headers,$OutFile)

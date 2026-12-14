@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 - 2026-12-14
+
+- **Automatic quota cooldowns:** when a search provider or extractor reports exhausted credits/quota (HTTP 402,
+  HTTP 429 with `QUOTA_LIMITED`, Tavily 432/433/434, or an insufficient-credits message), the server pauses that
+  provider in `cooldowns.json` until the renewal timestamp it reports (`resets_at`, Brave's long
+  `x-ratelimit-reset` window, a long `Retry-After`, or a one-hour fallback). Lower-priority providers serve
+  meanwhile; the config list and enabled switches are never modified, and after renewal the provider is tried
+  again in its original priority slot. Single mode falls back to the configured chain while its provider is paused.
+  `last.json` reports skipped providers in `search.paused` and active cooldowns in `cooldowns`.
+
 ## 0.1.0 — 2026-12-13
 
 First release: configurable web search for OpenCode Rune, in two halves that communicate only through

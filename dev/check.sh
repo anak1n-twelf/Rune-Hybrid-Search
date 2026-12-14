@@ -31,7 +31,7 @@ node "$plugin_dir/test/ui.test.js"
 
 # 2. Manifest: this plugin, this version, this contract.
 require "$plugin_dir/plugin.toml" 'id = "hybrid-search"'
-require "$plugin_dir/plugin.toml" 'version = "0.1.0"'
+require "$plugin_dir/plugin.toml" 'version = "0.2.0"'
 require "$plugin_dir/plugin.toml" 'contract = "1.13"'
 
 # 3. The pieces the installers and the host look for are present.

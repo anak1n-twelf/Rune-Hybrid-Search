@@ -44,8 +44,11 @@ no está instalado, la fila de estado lo dice e indica que lo instales y vuelvas
 
 Cada lista se ordena con subir/bajar y se activa o desactiva por fila. El orden es el comportamiento: en los modos de
 cadena se prueba la lista de buscadores de arriba abajo hasta que uno devuelve al menos un resultado, y cada URL se
-ofrece a los extractores de arriba abajo hasta que uno devuelve texto de la página. Los proveedores nuevos que OpenCode
-reporte se añaden a la lista (desactivados) la primera vez que carga la página. La sección de extractores solo aparece
+ofrece a los extractores de arriba abajo hasta que uno devuelve texto de la página. Si un proveedor informa que su
+saldo o sus créditos se agotaron (HTTP 402, códigos de cuota/créditos), el servidor lo pausa automáticamente hasta la
+fecha de renovación que indique (o una hora si no indica ninguna). El proveedor pausado conserva su interruptor y su
+posición en la lista; mientras tanto responden los siguientes y, al renovarse, se vuelve a probar en su lugar
+original. Los proveedores nuevos que OpenCode reporte se añaden a la lista (desactivados) la primera vez que carga la página. La sección de extractores solo aparece
 en modo híbrido, con «Páginas a leer» (0–5) y «Máx. caracteres» por página.
 
 ![La sección de claves](docs/images/keys.png)
@@ -148,7 +151,8 @@ Las dos mitades se encuentran en una carpeta —`%USERPROFILE%\.config\opencode\
 | --- | --- | --- |
 | `config.json` | La página de ajustes (escritura atómica vía `.tmp` + renombre) | `version`, `mode`, `single`, listas ordenadas `search`/`extract` de `{id, enabled}`, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
 | `secrets.json` | La página de ajustes (valor por stdin, permisos de solo usuario) | Hasta cinco claves: `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY`, `JINA_API_KEY`, `TINYFISH_API_KEY`, `TAVILY_API_KEY` |
-| `last.json` | El servidor, tras cada búsqueda del enrutador | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried`, conteos `extract`, `results`, `error` — nunca la consulta ni URLs |
+| `last.json` | El servidor, tras cada búsqueda del enrutador | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried` (más `search.paused` si se saltó un proveedor), conteos `extract`, `results`, `error` y `cooldowns` (ids, `until`, códigos de motivo) — nunca la consulta ni URLs |
+| `cooldowns.json` | El servidor, cuando un proveedor informa cuota o créditos agotados | Ids de proveedores pausados con `until` (marca de renovación), un código corto de motivo, estado HTTP y `recordedAt` — sin consulta, sin URLs y sin claves |
 
 ## Instalación
 
@@ -272,7 +276,7 @@ prompt de agente en `%APPDATA%\rune-opencode\plugin-backups`) y recarga como arr
 
 ## Compatibilidad
 
-- **Contrato `1.13`** (`plugin.toml`, id `hybrid-search`, versión `0.1.0`). La mitad de Rune es un plugin de ventana
+- **Contrato `1.13`** (`plugin.toml`, id `hybrid-search`, versión `0.2.0`). La mitad de Rune es un plugin de ventana
   en JavaScript (CommonJS): `plugin.defineWindow`, página de ajustes nativa, nada async en el render.
 - **Windows y POSIX.** La página de ajustes escribe sus archivos a través del servicio Process del host (PowerShell
   en Windows, `sh` en el resto); el servidor resuelve la carpeta compartida como
@@ -293,7 +297,7 @@ conteos. No hay telemetría. Detalle completo: [PRIVACY.md](PRIVACY.md).
 
 | Ruta | Qué es |
 | --- | --- |
-| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.1.0`, contrato `1.13` |
+| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.2.0`, contrato `1.13` |
 | `init.js` | Entrada de la mitad de ventana: registra la página de ajustes |
 | `lib/model.js` | Modelo puro: normalización de la configuración, movimientos de listas, nombres de clave, resumen de `last.json` |
 | `lib/files.js` | E/S de archivos a través del servicio Process del host (PowerShell en Windows, `sh` en POSIX); las claves solo viajan por stdin |

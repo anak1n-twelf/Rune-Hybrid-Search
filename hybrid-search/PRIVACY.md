@@ -28,13 +28,14 @@ does not control it.
 
 ## What stays on your machine
 
-Three files in the shared folder above:
+Four files in the shared folder above:
 
 | File | Written by | Read by | Contents |
 | --- | --- | --- | --- |
 | `config.json` | The Rune settings page | The server, on **every** search | Mode, single provider, ordered `{id, enabled}` search and extractor lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults`. No secrets. |
 | `secrets.json` | The Rune settings page | The server | Only the five keys below. |
 | `last.json` | The server, after each router search | The Rune settings page | A summary only: see below. |
+| `cooldowns.json` | The server, when a provider reports quota or credit exhaustion | The server, on every search | Paused provider ids with their `until` renewal timestamp, a short reason code, HTTP status and `recordedAt`. No query, URLs or keys. |
 
 ### Keys (`secrets.json`)
 
@@ -55,11 +56,14 @@ Three files in the shared folder above:
 `last.json` never contains the query and never contains URLs. It holds only:
 
 - `at` (timestamp), `mode`, `query_chars` (the **length** of the query, not the query), `ms`,
-- `search.used` and `search.tried` (provider ids with `ok`, `ms` and `count`),
+- `search.used` and `search.tried` (provider ids with `ok`, `ms` and `count`), plus `search.paused` (ids skipped
+  because their quota is exhausted, with the `until` timestamp),
 - `extract` (extractor ids with `ok`/`fail` counts),
-- `results` (how many results were returned) and `error`.
+- `results` (how many results were returned) and `error`,
+- `cooldowns` when a provider is paused: its id, `until` timestamp and a short reason code.
 
-The router records provider IDs and fixed error categories. It discards raw provider error messages.
+The router records provider IDs and fixed error categories. It discards raw provider error messages; quota failures
+only store a short code such as `insufficient_credits` or an HTTP status in `cooldowns.json`.
 
 ## Turning it off
 

@@ -48,8 +48,11 @@ shows Active and a one-line summary of the last router search.
 
 Each list is ordered with **move up / move down** buttons and switched on or off per row. Order is behaviour: in
 fallback and hybrid modes the search list is tried top to bottom until one provider returns at least one result, and
-each URL is offered to the extractors top to bottom until one returns page text. New providers OpenCode reports are
-merged into the list (disabled) the first time the page loads. The extractor section only appears in hybrid mode, with
+each URL is offered to the extractors top to bottom until one returns page text. If a provider reports that its
+quota or credits are exhausted (HTTP 402, quota/credit error codes), the server pauses it automatically until the
+renewal time it reports (or one hour when it reports none). The paused provider keeps its enabled switch and its
+position in the list; lower providers serve meanwhile, and after renewal it is tried again in its original slot.
+New providers OpenCode reports are merged into the list (disabled) the first time the page loads. The extractor section only appears in hybrid mode, with
 **Pages to read** (0–5) and **Max characters** per page.
 
 ### Keys that are never shown
@@ -155,7 +158,8 @@ The two halves meet in one folder — `%USERPROFILE%\.config\opencode\hybrid-sea
 | --- | --- | --- |
 | `config.json` | Settings page (atomic write via `.tmp` + rename) | `version`, `mode`, `single`, ordered `search`/`extract` `{id, enabled}` lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
 | `secrets.json` | Settings page (value over stdin, user-only permissions) | Up to five keys: `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY`, `JINA_API_KEY`, `TINYFISH_API_KEY`, `TAVILY_API_KEY` |
-| `last.json` | Server, after each router search | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried`, `extract` counts, `results`, `error` — never the query, never URLs |
+| `last.json` | Server, after each router search | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried` (plus `search.paused` when a provider was skipped), `extract` counts, `results`, `error`, and `cooldowns` (ids, `until`, reason codes) — never the query, never URLs |
+| `cooldowns.json` | Server, when a provider reports quota/credit exhaustion | Paused provider ids with `until` (renewal timestamp), a short reason code, HTTP status and `recordedAt` — no query, no URLs, no keys |
 
 ## Installation
 
@@ -277,7 +281,7 @@ under `%APPDATA%\rune-opencode\plugin-backups`), then reload as above.
 
 ## Compatibility
 
-- **Contract `1.13`** (`plugin.toml`, id `hybrid-search`, version `0.1.0`). The Rune half is a JavaScript
+- **Contract `1.13`** (`plugin.toml`, id `hybrid-search`, version `0.2.0`). The Rune half is a JavaScript
   (CommonJS) window plugin — `plugin.defineWindow`, a native settings page, no async work in render.
 - **Windows and POSIX.** The settings page writes its files through the host Process service (PowerShell on Windows,
   `sh` elsewhere); the server resolves the shared folder as `~/.config/opencode/hybrid-search/` on every platform
@@ -296,7 +300,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 
 | Path | What it is |
 | --- | --- |
-| `plugin.toml` | Manifest: id `hybrid-search`, version `0.1.0`, contract `1.13` |
+| `plugin.toml` | Manifest: id `hybrid-search`, version `0.2.0`, contract `1.13` |
 | `init.js` | Window half entry: registers the settings page |
 | `lib/model.js` | Pure model: config normalization, list moves/toggles, key-name helpers, `last.json` summary |
 | `lib/files.js` | File I/O through the host Process service (PowerShell on Windows, `sh` on POSIX); keys only ever travel on stdin |
