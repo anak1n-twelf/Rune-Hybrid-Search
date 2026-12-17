@@ -293,7 +293,7 @@ their renewal timestamps and short reason codes. There is no telemetry. Full det
 - [Security](SECURITY.md) — Windows and POSIX file writes, key handling and how to report a vulnerability.
 - [Contributing](CONTRIBUTING.md) — license of contributions, locales and the test plan.
 - [Code of conduct](CODE_OF_CONDUCT.md).
-- [Changelog](hybrid-search/CHANGELOG.md) - 0.2.0 adds automatic quota cooldowns (0.1.0 was the first release).
+- [Changelog](hybrid-search/CHANGELOG.md) - 0.2.1 declares the capabilities Rune 1.1.1 requires (0.2.0 added automatic quota cooldowns).
 
 ## Development
 

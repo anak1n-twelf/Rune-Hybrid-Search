@@ -281,7 +281,7 @@ under `%APPDATA%\rune-opencode\plugin-backups`), then reload as above.
 
 ## Compatibility
 
-- **Contract `1.13`** (`plugin.toml`, id `hybrid-search`, version `0.2.0`). The Rune half is a JavaScript
+- **Contract `1.13`** (`plugin.toml`, id `hybrid-search`, version `0.2.1`). The Rune half is a JavaScript
   (CommonJS) window plugin — `plugin.defineWindow`, a native settings page, no async work in render.
 - **Windows and POSIX.** The settings page writes its files through the host Process service (PowerShell on Windows,
   `sh` elsewhere); the server resolves the shared folder as `~/.config/opencode/hybrid-search/` on every platform
@@ -300,7 +300,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 
 | Path | What it is |
 | --- | --- |
-| `plugin.toml` | Manifest: id `hybrid-search`, version `0.2.0`, contract `1.13` |
+| `plugin.toml` | Manifest: id `hybrid-search`, version `0.2.1`, contract `1.13` |
 | `init.js` | Window half entry: registers the settings page |
 | `lib/model.js` | Pure model: config normalization, list moves/toggles, key-name helpers, `last.json` summary |
 | `lib/files.js` | File I/O through the host Process service (PowerShell on Windows, `sh` on POSIX); keys only ever travel on stdin |

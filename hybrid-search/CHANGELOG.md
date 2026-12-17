@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 - 2026-12-17
+
+- **Rune 1.1.1 capability manifest:** `plugin.toml` now declares `capabilities = ["process", "server-write"]`, the
+  minimum the settings page uses. Rune 1.1.1 default-denies privileged host capabilities for third-party plugins, so
+  without the declaration the Process service (config, keys, `last.json`) and the test-search POST to the Server
+  service fail at runtime even when the plugin shows as enabled. The OpenCode server half is unchanged.
+
 ## 0.2.0 - 2026-12-14
 
 - **Automatic quota cooldowns:** when a search provider or extractor reports exhausted credits/quota (HTTP 402,

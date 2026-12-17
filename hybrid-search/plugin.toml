@@ -1,5 +1,8 @@
 id = "hybrid-search"
 name = "Hybrid Search"
-version = "0.2.0"
+version = "0.2.1"
 contract = "1.13"
 description = "Routes web search through a configurable fallback chain and enriches results with page content in OpenCode Rune."
+# Rune 1.1.1 default-denies privileged host capabilities. Process runs the
+# PowerShell/sh file helpers; Server POST runs the settings-page test search.
+capabilities = ["process", "server-write"]
