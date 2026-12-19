@@ -309,6 +309,80 @@ function create(ctx, deps) {
     wantLoad();
   }
 
+  let appCache = null;
+  let appRead = false;
+  function getApp() {
+    if (!appRead) {
+      appRead = true;
+      try {
+        appCache = ctx.GetService("App") || null;
+      } catch (err) {
+        appCache = null;
+      }
+    }
+    return appCache;
+  }
+
+  function isHybridSettingsRoute(route) {
+    return Boolean(route && typeof route === "object" && route.kind === "settings" && route.settingsPage === "hybrid-search");
+  }
+
+  // Refresh only while this settings page is the current route when the host
+  // exposes App.Route(); without it, refresh is harmless.
+  function refreshIfOnPage() {
+    const app = getApp();
+    if (app && typeof app.Route === "function") {
+      try {
+        if (!isHybridSettingsRoute(app.Route())) {
+          return;
+        }
+      } catch (err) {
+        // Fall through to refresh: an unreadable route must not block it.
+      }
+    }
+    refresh();
+  }
+
+  function connectHostSignal(signal, handler) {
+    if (!signal || typeof signal.Connect !== "function") {
+      return;
+    }
+    try {
+      signal.Connect(handler);
+    } catch (err) {
+      // The host rejected this listener; the manual Refresh button still works.
+    }
+  }
+
+  // Coming back to the page, the window becoming visible or the server
+  // reconnecting reloads config, providers, keys and last.json. The host
+  // disconnects these connections when this plugin half goes away.
+  try {
+    const app = getApp();
+    if (app) {
+      connectHostSignal(app.RouteChanged, (route) => {
+        if (isHybridSettingsRoute(route)) {
+          refresh();
+        }
+      });
+      connectHostSignal(app.VisibilityChanged, (visible) => {
+        if (visible === true) {
+          refreshIfOnPage();
+        }
+      });
+    }
+    const serverForEvents = getServer();
+    if (serverForEvents) {
+      connectHostSignal(serverForEvents.Connected, (connected) => {
+        if (connected === true) {
+          refreshIfOnPage();
+        }
+      });
+    }
+  } catch (err) {
+    // Auto-refresh is best effort; the page still loads and refreshes manually.
+  }
+
   async function reloadKeys() {
     const files = getFiles();
     if (files && typeof files.keyStatus === "function") {
@@ -499,11 +573,12 @@ function create(ctx, deps) {
     if (!last) {
       return t("status.noLast");
     }
+    const mode = last.mode !== "" ? t("mode." + last.mode) : "-";
     if (last.error) {
-      return t("status.lastError", { mode: t("mode." + last.mode), ms: last.ms });
+      return t("status.lastError", { mode: mode, ms: last.ms });
     }
     const base = t("status.last", {
-      mode: t("mode." + last.mode),
+      mode: mode,
       provider: last.used !== "" ? providerLabel(last.used) : "-",
       count: last.results,
       ms: last.ms,
@@ -511,6 +586,35 @@ function create(ctx, deps) {
     return last.extract.length > 0
       ? base + " " + t("status.lastExtract", { extractors: last.extract.map(providerLabel).join(", ") })
       : base;
+  }
+
+  function formatRenewal(until) {
+    const date = new Date(until);
+    if (!Number.isFinite(date.getTime())) {
+      return "-";
+    }
+    try {
+      return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    } catch (err) {
+      return date.toISOString();
+    }
+  }
+
+  function pausedBadges() {
+    const last = model.summarizeLast(state.last);
+    if (!last || last.paused.length === 0) {
+      return [];
+    }
+    return last.paused.map((entry) =>
+      ui.badge({
+        key: "hs-paused-" + entry.id,
+        text: t("status.pausedUntil", {
+          provider: providerLabel(entry.id),
+          time: formatRenewal(entry.until),
+        }),
+        variant: "warning",
+      }),
+    );
   }
 
   function statusSection() {
@@ -530,6 +634,8 @@ function create(ctx, deps) {
         ),
       );
     } else {
+      const controls = pausedBadges();
+      controls.push(refreshButton("hs-status"));
       rows.push(
         ui.settingsRow(
           {
@@ -537,7 +643,9 @@ function create(ctx, deps) {
             title: t("status.active"),
             description: lastDescription(),
           },
-          refreshButton("hs-status"),
+          controls.length === 1
+            ? controls[0]
+            : ui.row({ key: "hs-status-controls", gap: 6, align: "center", wrap: true }, controls),
         ),
       );
     }

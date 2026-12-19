@@ -47,6 +47,7 @@ const ui = {
   select: (props) => node("select", props),
   iconButton: (props) => node("iconButton", props),
   icon: (name, props) => node("icon", props),
+  badge: (props) => node("badge", props),
   divider: () => node("divider"),
   settingsList: (props, children) => node("settingsList", props, children),
   settingsRow: (props, control) => node("settingsRow", props, control),
@@ -79,10 +80,37 @@ const i18n = {
   },
 };
 
+function makeHostSignal() {
+  const listeners = [];
+  return {
+    Connect(callback) {
+      const entry = { callback: callback, connected: true };
+      listeners.push(entry);
+      return {
+        get Connected() {
+          return entry.connected;
+        },
+        Disconnect() {
+          entry.connected = false;
+        },
+      };
+    },
+    Fire(...args) {
+      for (const entry of listeners.slice()) {
+        if (entry.connected) {
+          entry.callback(...args);
+        }
+      }
+    },
+  };
+}
+
 function makeCtx(options) {
   const opts = options || {};
   const pages = [];
   const editors = [];
+  const menus = [];
+  const layoutOpens = [];
   const serverCalls = [];
   const processCalls = [];
   const fileKeys = new Map(Object.entries(opts.fileKeys || {}));
@@ -99,9 +127,23 @@ function makeCtx(options) {
       return version;
     },
   };
+  const routeChanged = makeHostSignal();
+  const visibilityChanged = makeHostSignal();
+  const serverConnected = makeHostSignal();
+  let currentRoute = opts.route || { kind: "settings", settingsPage: "hybrid-search" };
+
+  const layout = {
+    OpenSettings(pageId) {
+      if (opts.layoutOpenThrows === true) {
+        throw new Error("layout rejected the page id");
+      }
+      layoutOpens.push(pageId);
+    },
+  };
 
   const server = {
     calls: serverCalls,
+    Connected: serverConnected,
     RequestAsync: async (method, path, body) => {
       serverCalls.push({ method: method, path: path, body: body });
       if (method === "GET" && path === "/api/websearch/provider") {
@@ -174,11 +216,23 @@ function makeCtx(options) {
     },
   };
 
+  const app = {
+    Route: () => currentRoute,
+    RouteChanged: routeChanged,
+    VisibilityChanged: visibilityChanged,
+  };
+
   const ctx = {
-    contract: "1.13",
+    contract: "1.22",
     platform: "win32",
     AddSettingsPage: (spec) => {
       pages.push(spec);
+    },
+    AddMenuItem: (spec) => {
+      if (opts.addMenuItemThrows === true) {
+        throw new Error("menu rejected the item");
+      }
+      menus.push(spec);
     },
     CreateEditor: () => {
       const editor = {
@@ -204,6 +258,12 @@ function makeCtx(options) {
       if (name === "I18n") {
         return i18n;
       }
+      if (name === "App" && opts.rejectApp !== true) {
+        return app;
+      }
+      if (name === "Layout" && opts.rejectLayout !== true) {
+        return layout;
+      }
       throw new Error("no service " + name);
     },
   };
@@ -211,6 +271,8 @@ function makeCtx(options) {
     ctx: ctx,
     pages: pages,
     editors: editors,
+    menus: menus,
+    layoutOpens: layoutOpens,
     server: server,
     serverCalls: serverCalls,
     proc: proc,
@@ -218,6 +280,14 @@ function makeCtx(options) {
     fileKeys: fileKeys,
     envKeys: envKeys,
     signal: signal,
+    signals: {
+      routeChanged: routeChanged,
+      visibilityChanged: visibilityChanged,
+      serverConnected: serverConnected,
+    },
+    setRoute: (route) => {
+      currentRoute = route;
+    },
   };
 }
 
@@ -407,10 +477,44 @@ async function main() {
       results: 8,
       ms: 1840,
       extract: ["firecrawl"],
+      paused: [],
       error: false,
     });
     assert.strictEqual(model.summarizeLast(null), null);
     assert.strictEqual(model.summarizeLast({ query: "secret", urls: ["https://x"] }), null);
+
+    const pausedSummary = model.summarizeLast({
+      mode: "hybrid",
+      ms: 64,
+      search: {
+        used: "exa",
+        tried: [],
+        paused: [
+          { id: "brave", until: 1500 },
+          { id: "brave", until: 1200 },
+        ],
+      },
+      extract: [],
+      results: 2,
+      error: null,
+      cooldowns: [
+        { id: "brave", until: 3000, reason: "quota" },
+        { id: "tavily", until: 2500 },
+        { id: "BAD ID", until: 4000 },
+        { id: "jina", until: "soon" },
+      ],
+    });
+    assert.deepStrictEqual(pausedSummary.paused, [
+      { id: "brave", until: 3000 },
+      { id: "tavily", until: 2500 },
+    ]);
+    const onlyPaused = model.summarizeLast({
+      cooldowns: [{ id: "brave", until: 5000, reason: "quota" }],
+    });
+    assert.ok(onlyPaused, "a cooldown-only summary is still usable");
+    assert.deepStrictEqual(onlyPaused.paused, [{ id: "brave", until: 5000 }]);
+    assert.strictEqual(onlyPaused.mode, "");
+    assert.strictEqual(onlyPaused.used, "");
     assert.deepStrictEqual(model.extractProviderIds(["a", { providerID: "b" }]), ["a", "b"]);
     assert.deepStrictEqual(
       model.extractProviderIds({ data: [{ id: "hybrid" }, { id: "brave" }] }),
@@ -479,8 +583,8 @@ async function main() {
     const toml = fs.readFileSync(path.join(__dirname, "..", "plugin.toml"), "utf8");
     assert.ok(toml.includes('id = "hybrid-search"'), toml);
     assert.ok(toml.includes('name = "Hybrid Search"'), toml);
-    assert.ok(toml.includes('version = "0.2.1"'), toml);
-    assert.ok(toml.includes('contract = "1.13"'), toml);
+    assert.ok(toml.includes('version = "0.3.0"'), toml);
+    assert.ok(toml.includes('contract = "1.22"'), toml);
     assert.ok(toml.includes('capabilities = ["process", "server-write"]'), toml);
   });
 
@@ -596,6 +700,129 @@ async function main() {
     assert.ok(shown.includes("1 result(s)"), shown);
     assert.ok(shown.includes("123 ms"), shown);
     assert.ok(shown.includes("Example Title"), shown);
+  });
+
+  await test("menu: composer.add opens the Hybrid Search settings page", () => {
+    const mh = makeCtx();
+    init(mh.ctx);
+    assert.strictEqual(mh.menus.length, 1);
+    const item = mh.menus[0];
+    assert.strictEqual(item.menu, "composer.add");
+    assert.strictEqual(item.id, "hybrid-search-settings");
+    assert.strictEqual(item.title, locale["menu.openSettings"]);
+    assert.strictEqual(item.icon, "magnifying-glass");
+    assert.strictEqual(typeof item.run, "function");
+    item.run();
+    assert.deepStrictEqual(mh.layoutOpens, ["hybrid-search"]);
+  });
+
+  await test("menu: rejected contributions and missing App/Layout do not stop the page", () => {
+    const gh = makeCtx({ addMenuItemThrows: true, rejectApp: true });
+    assert.doesNotThrow(() => init(gh.ctx));
+    assert.strictEqual(gh.pages.length, 1, "settings page still registered");
+    assert.strictEqual(gh.menus.length, 0);
+
+    const lh = makeCtx({ layoutOpenThrows: true });
+    init(lh.ctx);
+    assert.strictEqual(lh.menus.length, 1);
+    assert.doesNotThrow(() => lh.menus[0].run());
+    assert.deepStrictEqual(lh.layoutOpens, []);
+  });
+
+  await test("refresh: route, visibility and server reconnect reload the page", async () => {
+    const rh = makeCtx();
+    init(rh.ctx);
+    const rpage = rh.pages[0];
+    rpage.render(undefined, 420);
+    await tick();
+    rpage.render(undefined, 420);
+    await tick();
+    const providerGets = () =>
+      rh.serverCalls.filter((c) => c.method === "GET" && c.path === "/api/websearch/provider").length;
+    const base = providerGets();
+    assert.ok(base >= 1, "initial load fetched providers");
+
+    rh.signals.routeChanged.Fire({ kind: "settings", settingsPage: "other" });
+    await tick();
+    assert.strictEqual(providerGets(), base, "another settings page is ignored");
+
+    rh.signals.routeChanged.Fire({ kind: "settings", settingsPage: "hybrid-search" });
+    await tick();
+    assert.strictEqual(providerGets(), base + 1, "returning to the page refreshes");
+
+    rh.setRoute({ kind: "settings", settingsPage: "hybrid-search" });
+    rh.signals.visibilityChanged.Fire(true);
+    await tick();
+    assert.strictEqual(providerGets(), base + 2, "window visible refreshes");
+
+    rh.signals.visibilityChanged.Fire(false);
+    await tick();
+    assert.strictEqual(providerGets(), base + 2, "window hidden does not refresh");
+
+    rh.signals.serverConnected.Fire(true);
+    await tick();
+    assert.strictEqual(providerGets(), base + 3, "server reconnect refreshes");
+
+    rh.setRoute({ kind: "session", sessionId: "s1" });
+    rh.signals.visibilityChanged.Fire(true);
+    await tick();
+    assert.strictEqual(providerGets(), base + 3, "visible on another route does not refresh");
+  });
+
+  await test("status: paused providers show badges with their renewal time", async () => {
+    const untilBrave = 1790000000000;
+    const untilTavily = 1790000060000;
+    const sh = makeCtx({
+      last: {
+        at: 1765630000000,
+        mode: "hybrid",
+        ms: 120,
+        search: {
+          used: "exa",
+          tried: [],
+          paused: [{ id: "brave", until: untilBrave }],
+        },
+        extract: [],
+        results: 3,
+        error: null,
+        cooldowns: [
+          { id: "brave", until: untilBrave, reason: "quota" },
+          { id: "tavily", until: untilTavily, reason: "quota" },
+        ],
+      },
+    });
+    init(sh.ctx);
+    const spage = sh.pages[0];
+    let tree = spage.render(undefined, 420);
+    await tick();
+    tree = spage.render(undefined, 420);
+    await tick();
+    tree = spage.render(undefined, 420);
+    const badges = collect(tree, "badge");
+    assert.strictEqual(badges.length, 2, "one badge per paused provider");
+    const byKey = {};
+    for (const badge of badges) {
+      byKey[badge.props.key] = badge;
+      assert.strictEqual(badge.props.variant, "warning");
+      assert.ok(String(badge.props.text).includes("paused until"), badge.props.text);
+    }
+    assert.ok(byKey["hs-paused-brave"], "Brave badge");
+    assert.ok(byKey["hs-paused-tavily"], "Tavily badge");
+    const expectedTime = new Date(untilTavily).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    assert.ok(byKey["hs-paused-tavily"].props.text.includes(expectedTime), byKey["hs-paused-tavily"].props.text);
+    const shown = propStrings(tree).join("\n");
+    assert.ok(shown.includes("Brave"), "provider label in badge");
+    assert.ok(shown.includes("Tavily"), "provider label in badge");
+  });
+
+  await test("status: no badges when last.json has no paused providers", async () => {
+    const nh = makeCtx();
+    init(nh.ctx);
+    const npage = nh.pages[0];
+    npage.render(undefined, 420);
+    await tick();
+    const tree = npage.render(undefined, 420);
+    assert.strictEqual(collect(tree, "badge").length, 0);
   });
 
   await test("locales: every key used by the code exists in en.json and es.json", () => {

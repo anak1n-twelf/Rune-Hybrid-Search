@@ -9,6 +9,8 @@
   "status.missingTitle": "Server component not detected",
   "status.missingDescription": "Install the Hybrid Search server component and restart OpenCode, then reopen this page.",
   "status.last": "Last search: {{mode}} via {{provider}}, {{count}} result(s) in {{ms}} ms.",
+  "status.pausedUntil": "{{provider}} paused until {{time}}",
+  "menu.openSettings": "Open Hybrid Search settings",
   "mode.title": "Mode",
   "mode.label": "Search mode",
   "mode.help": "Hybrid enriches the first results with page content; fallback returns the first provider that answers.",

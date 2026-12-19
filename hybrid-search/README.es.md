@@ -5,7 +5,7 @@
 **Búsqueda web que enrutas tú: una cadena de respaldo ordenada sobre los proveedores integrados de OpenCode más Brave, extracción opcional de páginas y una sola página nativa de ajustes para modos, orden y claves.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-contrato%201.13-6f42c1)](https://github.com/anomalyco/opencode-rune)
+[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-contrato%201.22-6f42c1)](https://github.com/anomalyco/opencode-rune)
 [![Plugin](https://img.shields.io/badge/plugin-JavaScript-f1e05a)](#desarrollo)
 
 [English](README.md) · [Recorrido](#recorrido) · [Cómo funciona](#cómo-funciona) · [Modos](#modos) · [Proveedores](#proveedores) · [Instalación](#instalación) · [Privacidad](#privacidad) · [Desarrollo](#desarrollo)
@@ -38,7 +38,10 @@ En la captura anterior, Brave Search devolvió ocho resultados y Firecrawl extra
 **Settings › Hybrid Search** es una página nativa con seis secciones: **Estado**, **Modo**, **Buscadores, en orden**,
 **Extractores, en orden**, **Claves** y **Probar**. Todo se guarda en cuanto lo cambias. Si el componente de servidor
 no está instalado, la fila de estado lo dice e indica que lo instales y vuelvas a abrir la página; si está, muestra
-«Activo» y un resumen de la última búsqueda del enrutador.
+«Activo», un resumen de la última búsqueda del enrutador y una insignia de aviso por cada proveedor en pausa con su
+hora de renovación. La página recarga sus datos sola al volver a ella, cuando la ventana se hace visible o cuando el
+servidor se reconecta; el botón Actualizar sigue disponible para recargar a mano. El menú **+** del compositor
+también incluye **Abrir ajustes de Hybrid Search**, que lleva directo a esta página.
 
 ![Buscadores y extractores en orden](docs/images/order.png)
 
@@ -48,7 +51,8 @@ ofrece a los extractores de arriba abajo hasta que uno devuelve texto de la pág
 saldo o sus créditos se agotaron (HTTP 402, códigos de cuota/créditos), el servidor lo pausa automáticamente hasta la
 fecha de renovación que indique (o una hora si no indica ninguna). El proveedor pausado conserva su interruptor y su
 posición en la lista; mientras tanto responden los siguientes y, al renovarse, se vuelve a probar en su lugar
-original. Los proveedores nuevos que OpenCode reporte se añaden a la lista (desactivados) la primera vez que carga la página. La sección de extractores solo aparece
+original. La sección Estado muestra cada proveedor en pausa como insignia de aviso con la hora de renovación de
+`last.json`. Los proveedores nuevos que OpenCode reporte se añaden a la lista (desactivados) la primera vez que carga la página. La sección de extractores solo aparece
 en modo híbrido, con «Páginas a leer» (0–5) y «Máx. caracteres» por página.
 
 ![La sección de claves](docs/images/keys.png)
@@ -158,7 +162,7 @@ Las dos mitades se encuentran en una carpeta —`%USERPROFILE%\.config\opencode\
 
 **Requisitos**
 
-- **OpenCode Rune**, contrato `1.13` (ver `plugin.toml`). Probado en vivo con Rune `0.0.0-dev-1441`.
+- **OpenCode Rune**, contrato `1.22` (ver `plugin.toml`). Probado en vivo con Rune `0.0.0-dev-1441`.
 - Node.js **no** hace falta para ejecutar el plugin; solo para las pruebas de [Desarrollo](#desarrollo).
 
 Necesitas las dos mitades: el plugin de Rune (la página de ajustes) y el componente de servidor (el proveedor
@@ -276,7 +280,7 @@ prompt de agente en `%APPDATA%\rune-opencode\plugin-backups`) y recarga como arr
 
 ## Compatibilidad
 
-- **Contrato `1.13`** (`plugin.toml`, id `hybrid-search`, versión `0.2.1`). La mitad de Rune es un plugin de ventana
+- **Contrato `1.22`** (`plugin.toml`, id `hybrid-search`, versión `0.3.0`). La mitad de Rune es un plugin de ventana
   en JavaScript (CommonJS): `plugin.defineWindow`, página de ajustes nativa, nada async en el render.
 - **Windows y POSIX.** La página de ajustes escribe sus archivos a través del servicio Process del host (PowerShell
   en Windows, `sh` en el resto); el servidor resuelve la carpeta compartida como
@@ -297,7 +301,7 @@ conteos. No hay telemetría. Detalle completo: [PRIVACY.md](PRIVACY.md).
 
 | Ruta | Qué es |
 | --- | --- |
-| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.2.1`, contrato `1.13` |
+| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.3.0`, contrato `1.22` |
 | `init.js` | Entrada de la mitad de ventana: registra la página de ajustes |
 | `lib/model.js` | Modelo puro: normalización de la configuración, movimientos de listas, nombres de clave, resumen de `last.json` |
 | `lib/files.js` | E/S de archivos a través del servicio Process del host (PowerShell en Windows, `sh` en POSIX); las claves solo viajan por stdin |

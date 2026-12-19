@@ -5,7 +5,7 @@
 **Configurable web search for OpenCode Rune: an ordered fallback chain, optional page extraction, and one native settings page for modes, order and keys.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-contract%201.13-6f42c1)](https://github.com/anomalyco/opencode-rune)
+[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-contract%201.22-6f42c1)](https://github.com/anomalyco/opencode-rune)
 [![Plugin](https://img.shields.io/badge/plugin-JavaScript-f1e05a)](hybrid-search/README.md#development)
 
 [Feature tour](#feature-tour) · [How it works](#how-it-works) · [Modes](#modes) · [Providers](#providers) · [Install with an agent](#install-with-an-agent) · [Installation](#installation) · [Updating](#updating) · [Uninstalling](#uninstalling-and-rolling-back) · [Privacy](#privacy) · [Repository](#repository-layout) · [Development](#development) · [Español](hybrid-search/README.es.md)
@@ -180,7 +180,7 @@ history.
 
 ## Installation
 
-**Requirements:** OpenCode Rune at contract `1.13` (`plugin.toml`); both halves installed (the Rune plugin and the
+**Requirements:** OpenCode Rune at contract `1.22` (`plugin.toml`); both halves installed (the Rune plugin and the
 server component); Node.js only for the tests. Tested live on Rune `0.0.0-dev-1441`.
 
 ### Windows
@@ -293,7 +293,7 @@ their renewal timestamps and short reason codes. There is no telemetry. Full det
 - [Security](SECURITY.md) — Windows and POSIX file writes, key handling and how to report a vulnerability.
 - [Contributing](CONTRIBUTING.md) — license of contributions, locales and the test plan.
 - [Code of conduct](CODE_OF_CONDUCT.md).
-- [Changelog](hybrid-search/CHANGELOG.md) - 0.2.1 declares the capabilities Rune 1.1.1 requires (0.2.0 added automatic quota cooldowns).
+- [Changelog](hybrid-search/CHANGELOG.md) - 0.3.0 moves to contract 1.22 (0.2.1 declared the Rune 1.1.1 capabilities, 0.2.0 added automatic quota cooldowns).
 
 ## Development
 

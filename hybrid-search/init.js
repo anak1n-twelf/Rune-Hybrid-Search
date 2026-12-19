@@ -34,4 +34,30 @@ module.exports = plugin.defineWindow((ctx) => {
     entries: page.entries,
     render: page.render,
   });
+
+  // The composer's + menu opens these settings (contract 1.22). Guarded so an
+  // older host or a rejected contribution leaves the settings page working.
+  try {
+    if (typeof ctx.AddMenuItem === "function") {
+      ctx.AddMenuItem({
+        menu: "composer.add",
+        id: "hybrid-search-settings",
+        title: page.t("menu.openSettings"),
+        icon: "magnifying-glass",
+        order: 100,
+        run: () => {
+          try {
+            const layout = ctx.GetService("Layout");
+            if (layout && typeof layout.OpenSettings === "function") {
+              layout.OpenSettings("hybrid-search");
+            }
+          } catch (err) {
+            // Opening the settings page is best effort.
+          }
+        },
+      });
+    }
+  } catch (err) {
+    // Without the composer.add menu the settings page still loads.
+  }
 });

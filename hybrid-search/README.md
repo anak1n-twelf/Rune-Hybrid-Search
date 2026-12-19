@@ -5,7 +5,7 @@
 **Web search you route yourself: an ordered fallback chain over OpenCode's built-in providers plus Brave, optional page extraction, and one native settings page for modes, order and keys.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-contract%201.13-6f42c1)](https://github.com/anomalyco/opencode-rune)
+[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-contract%201.22-6f42c1)](https://github.com/anomalyco/opencode-rune)
 [![Plugin](https://img.shields.io/badge/plugin-JavaScript-f1e05a)](#development)
 
 [Feature tour](#feature-tour) · [How it works](#how-it-works) · [Modes](#modes) · [Providers](#providers) · [Installation](#installation) · [Install with an agent](#install-with-an-agent) · [Updating](#updating) · [Privacy](#privacy) · [Development](#development) · [Español](README.es.md)
@@ -40,7 +40,10 @@ The status in the screenshot above shows eight results from Brave Search, with p
 **Settings › Hybrid Search** is a native page with six sections: **Status**, **Mode**, **Search providers, in order**,
 **Extractors, in order**, **Keys** and **Test**. Every change is saved as soon as you make it. If the server component
 is not installed, the status row says so and tells you to install it and reopen the page; when it is there, the row
-shows Active and a one-line summary of the last router search.
+shows Active and a one-line summary of the last router search, plus a warning badge for each paused provider with its
+renewal time. The page reloads its data by itself when you return to it, when the window becomes visible again or when
+the server reconnects; the Refresh button remains for a manual reload. The composer's **+** menu also has **Open
+Hybrid Search settings**, which jumps straight to this page.
 
 ### Search providers and extractors, in order
 
@@ -51,8 +54,9 @@ fallback and hybrid modes the search list is tried top to bottom until one provi
 each URL is offered to the extractors top to bottom until one returns page text. If a provider reports that its
 quota or credits are exhausted (HTTP 402, quota/credit error codes), the server pauses it automatically until the
 renewal time it reports (or one hour when it reports none). The paused provider keeps its enabled switch and its
-position in the list; lower providers serve meanwhile, and after renewal it is tried again in its original slot.
-New providers OpenCode reports are merged into the list (disabled) the first time the page loads. The extractor section only appears in hybrid mode, with
+position in the list; lower providers serve meanwhile, and after renewal it is tried again in its original slot. The
+Status section shows each paused provider as a warning badge with the renewal hour from `last.json`. New providers
+OpenCode reports are merged into the list (disabled) the first time the page loads. The extractor section only appears in hybrid mode, with
 **Pages to read** (0–5) and **Max characters** per page.
 
 ### Keys that are never shown
@@ -165,7 +169,7 @@ The two halves meet in one folder — `%USERPROFILE%\.config\opencode\hybrid-sea
 
 **Requirements**
 
-- **OpenCode Rune**, contract `1.13` (see `plugin.toml`). Tested live on Rune `0.0.0-dev-1441`.
+- **OpenCode Rune**, contract `1.22` (see `plugin.toml`). Tested live on Rune `0.0.0-dev-1441`.
 - Node.js is **not** required to run the plugin; it is only needed for the tests in [Development](#development).
 
 You need both halves: the Rune plugin (the settings page) and the server component (the `hybrid` provider). Installing
@@ -281,7 +285,7 @@ under `%APPDATA%\rune-opencode\plugin-backups`), then reload as above.
 
 ## Compatibility
 
-- **Contract `1.13`** (`plugin.toml`, id `hybrid-search`, version `0.2.1`). The Rune half is a JavaScript
+- **Contract `1.22`** (`plugin.toml`, id `hybrid-search`, version `0.3.0`). The Rune half is a JavaScript
   (CommonJS) window plugin — `plugin.defineWindow`, a native settings page, no async work in render.
 - **Windows and POSIX.** The settings page writes its files through the host Process service (PowerShell on Windows,
   `sh` elsewhere); the server resolves the shared folder as `~/.config/opencode/hybrid-search/` on every platform
@@ -300,7 +304,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 
 | Path | What it is |
 | --- | --- |
-| `plugin.toml` | Manifest: id `hybrid-search`, version `0.2.1`, contract `1.13` |
+| `plugin.toml` | Manifest: id `hybrid-search`, version `0.3.0`, contract `1.22` |
 | `init.js` | Window half entry: registers the settings page |
 | `lib/model.js` | Pure model: config normalization, list moves/toggles, key-name helpers, `last.json` summary |
 | `lib/files.js` | File I/O through the host Process service (PowerShell on Windows, `sh` on POSIX); keys only ever travel on stdin |

@@ -269,6 +269,42 @@ function keyRequirement(providerId) {
   return "managed";
 }
 
+// Paused providers from last.json: search.paused (skipped) and cooldowns
+// (active at the end of the search), deduplicated by id keeping the later
+// renewal. Only ids and renewal timestamps are kept, never a reason text.
+function summarizePaused(last) {
+  const search = last.search && typeof last.search === "object" ? last.search : null;
+  const byId = {};
+  const order = [];
+  function add(entry) {
+    if (!entry || typeof entry !== "object") {
+      return;
+    }
+    const id = typeof entry.id === "string" && ID_PATTERN.test(entry.id) ? entry.id : null;
+    const until = typeof entry.until === "number" ? entry.until : NaN;
+    if (!id || !Number.isFinite(until) || until <= 0) {
+      return;
+    }
+    if (!Object.prototype.hasOwnProperty.call(byId, id)) {
+      order.push(id);
+      byId[id] = until;
+    } else if (until > byId[id]) {
+      byId[id] = until;
+    }
+  }
+  if (search && Array.isArray(search.paused)) {
+    for (const entry of search.paused) {
+      add(entry);
+    }
+  }
+  if (Array.isArray(last.cooldowns)) {
+    for (const entry of last.cooldowns) {
+      add(entry);
+    }
+  }
+  return order.map((id) => ({ id: id, until: byId[id] }));
+}
+
 // Fields of last.json the page shows (ids, counts, timings; never a query or URL).
 // Returns null when there is nothing usable; the page phrases it through i18n.
 function summarizeLast(last) {
@@ -284,15 +320,17 @@ function summarizeLast(last) {
       }
     }
   }
+  const paused = summarizePaused(last);
   const out = {
     mode: typeof last.mode === "string" ? last.mode : "",
     used: typeof used === "string" ? used : "",
     results: typeof last.results === "number" && Number.isFinite(last.results) ? last.results : 0,
     ms: typeof last.ms === "number" && Number.isFinite(last.ms) ? Math.trunc(last.ms) : 0,
     extract: extract,
+    paused: paused,
     error: Boolean(last.error),
   };
-  return out.mode === "" && out.used === "" && !out.error ? null : out;
+  return out.mode === "" && out.used === "" && !out.error && out.paused.length === 0 ? null : out;
 }
 
 // Accepts every result shape the server is known to return.

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 - 2026-12-18
+
+- **Rune contract 1.22:** `plugin.toml` now declares `contract = "1.22"`. Capabilities are unchanged
+  (`["process", "server-write"]`); the new features use only non-privileged host APIs.
+- **Paused providers in Status:** `lib/model.js` `summarizeLast` now reads `search.paused` and `cooldowns` from
+  `last.json` (ids and renewal timestamps only) and the settings page shows a warning `ui.badge` per paused provider
+  with its renewal time.
+- **Automatic refresh:** the settings page reloads config, providers, keys and `last.json` when the window navigates
+  back to this page (`App.RouteChanged` with `RouteInfo.settingsPage === "hybrid-search"`), becomes visible
+  (`App.VisibilityChanged`) or reconnects to the server (`Server.Connected`). The manual Refresh button remains.
+- **Composer shortcut:** a `composer.add` menu item (**Open Hybrid Search settings** / **Abrir ajustes de Hybrid
+  Search**) opens the settings page through `Layout.OpenSettings("hybrid-search")`. New host contributions and
+  listeners are guarded so a rejecting or older host leaves the settings page working.
+- The server component is unchanged.
+
 ## 0.2.1 - 2026-12-17
 
 - **Rune 1.1.1 capability manifest:** `plugin.toml` now declares `capabilities = ["process", "server-write"]`, the

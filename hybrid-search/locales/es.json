@@ -9,6 +9,8 @@
   "status.missingTitle": "Componente de servidor no detectado",
   "status.missingDescription": "Instala el componente de servidor de Hybrid Search y reinicia OpenCode; luego vuelve a abrir esta página.",
   "status.last": "Última búsqueda: {{mode}} vía {{provider}}, {{count}} resultado(s) en {{ms}} ms.",
+  "status.pausedUntil": "{{provider}} en pausa hasta {{time}}",
+  "menu.openSettings": "Abrir ajustes de Hybrid Search",
   "mode.title": "Modo",
   "mode.label": "Modo de búsqueda",
   "mode.help": "Híbrido enriquece los primeros resultados con el contenido de las páginas; la cadena de respaldo devuelve el primer proveedor que responde.",
