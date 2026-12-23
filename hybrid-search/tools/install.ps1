@@ -102,10 +102,18 @@ if ((Test-Overlap $realSource (Get-RealPath $target)) -or (Test-Overlap $realSou
   throw "Run the installer from a separate checkout or extracted zip."
 }
 
+function Get-Sha256Hex {
+  param([string]$Path)
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $stream = [System.IO.File]::OpenRead($Path)
+  try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace("-", "") }
+  finally { $stream.Dispose(); $sha.Dispose() }
+}
+
 function Copy-Checked {
   param([string]$From, [string]$To)
   Copy-Item -LiteralPath $From -Destination $To -Force
-  if ((Get-FileHash -LiteralPath $From).Hash -ne (Get-FileHash -LiteralPath $To).Hash) { throw "$To was not copied correctly." }
+  if ((Get-Sha256Hex -Path $From) -ne (Get-Sha256Hex -Path $To)) { throw "$To was not copied correctly." }
 }
 
 # Everything is copied and checked before anything installed is touched; then it is only renames, undone if one

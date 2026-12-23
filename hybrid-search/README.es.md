@@ -283,7 +283,7 @@ prompt de agente en `%APPDATA%\rune-opencode\plugin-backups`) y recarga como arr
 
 ## Compatibilidad
 
-- **Contrato `1.22`** (`plugin.toml`, id `hybrid-search`, versión `0.4.0`). La mitad de Rune es un plugin de ventana
+- **Contrato `1.22`** (`plugin.toml`, id `hybrid-search`, versión `0.4.1`). La mitad de Rune es un plugin de ventana
   en JavaScript (CommonJS): `plugin.defineWindow`, página de ajustes nativa, nada async en el render.
 - **Windows y POSIX.** La página de ajustes escribe sus archivos a través del servicio Process del host (PowerShell
   en Windows, `sh` en el resto); el servidor resuelve la carpeta compartida como
@@ -304,7 +304,7 @@ conteos. No hay telemetría. Detalle completo: [PRIVACY.md](PRIVACY.md).
 
 | Ruta | Qué es |
 | --- | --- |
-| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.4.0`, contrato `1.22` |
+| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.4.1`, contrato `1.22` |
 | `init.js` | Entrada de la mitad de ventana: registra la página de ajustes |
 | `lib/model.js` | Modelo puro: normalización de la configuración, movimientos de listas, nombres de clave, resumen de `last.json` |
 | `lib/files.js` | E/S de archivos a través del servicio Process del host (PowerShell en Windows, `sh` en POSIX); las claves solo viajan por stdin |

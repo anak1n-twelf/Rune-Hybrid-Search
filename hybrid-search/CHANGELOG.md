@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 - 2026-12-22
+
+- **Installer and ownership check without PowerShell modules:** the copy check computes SHA-256 with .NET and the secrets ownership test reads the ACL with .NET, so Windows CI no longer depends on `Get-FileHash` or `Get-Acl` being autoloaded.
+
 ## 0.4.0 - 2026-12-22
 
 - **Your settings can no longer be lost by a bad read.** If `config.json` cannot be read or is damaged, the page says

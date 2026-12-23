@@ -119,7 +119,7 @@ test("saveKey and deleteKey keep every other key, with user-only permissions", a
   await files.deleteKey("BRAVE_SEARCH_API_KEY");
   assert.deepEqual(leftovers(dir), []);
   if (windows) {
-    const script = "$a = Get-Acl -LiteralPath $env:HS_FILE; $a.AreAccessRulesProtected; @($a.Access).Count; " +
+    const script = "$a = [System.IO.File]::GetAccessControl($env:HS_FILE); $a.AreAccessRulesProtected; @($a.Access).Count; " +
       "@($a.Access)[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
     const acl = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
       env: { ...process.env, HS_FILE: at("secrets.json") },

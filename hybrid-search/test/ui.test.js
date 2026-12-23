@@ -595,7 +595,7 @@ async function main() {
     const toml = fs.readFileSync(path.join(__dirname, "..", "plugin.toml"), "utf8");
     assert.ok(toml.includes('id = "hybrid-search"'), toml);
     assert.ok(toml.includes('name = "Hybrid Search"'), toml);
-    assert.ok(toml.includes('version = "0.4.0"'), toml);
+    assert.ok(toml.includes('version = "0.4.1"'), toml);
     assert.ok(toml.includes('contract = "1.22"'), toml);
     assert.ok(toml.includes('capabilities = ["process", "server-write"]'), toml);
   });
