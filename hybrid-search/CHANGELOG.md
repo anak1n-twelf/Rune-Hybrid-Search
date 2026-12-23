@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 - 2026-12-22
+
+- **Windows security and installer edge cases:** the secrets file now receives an exact protected ACL for the current user through .NET instead of `icacls`; the installer copies files by relative names so 8.3 short paths from CI temp folders cannot break it; and the junction test resolves canonical paths.
+
 ## 0.4.1 - 2026-12-22
 
 - **Installer and ownership check without PowerShell modules:** the copy check computes SHA-256 with .NET and the secrets ownership test reads the ACL with .NET, so Windows CI no longer depends on `Get-FileHash` or `Get-Acl` being autoloaded.

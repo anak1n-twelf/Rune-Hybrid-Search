@@ -116,6 +116,16 @@ function Copy-Checked {
   if ((Get-Sha256Hex -Path $From) -ne (Get-Sha256Hex -Path $To)) { throw "$To was not copied correctly." }
 }
 
+# Copy by names relative to each folder, so 8.3 and long forms of the same path never disagree.
+function Copy-Tree {
+  param([string]$From, [string]$To)
+  New-Item -ItemType Directory -Force -Path $To | Out-Null
+  foreach ($entry in Get-ChildItem -LiteralPath $From -Force) {
+    $next = Join-Path $To $entry.Name
+    if ($entry.PSIsContainer) { Copy-Tree -From $entry.FullName -To $next } else { Copy-Checked $entry.FullName $next }
+  }
+}
+
 # Everything is copied and checked before anything installed is touched; then it is only renames, undone if one
 # fails. The new and old folders wait beside the plugins folder, not in it, where Rune would load them.
 $id = [Guid]::NewGuid().ToString("N").Substring(0, 8)
@@ -128,11 +138,7 @@ $previous = Join-Path $beside "hybrid-search-old-$id"
 $serverFiles = @("index.ts", "core.js", "package.json")
 $undo = New-Object System.Collections.Stack
 try {
-  New-Item -ItemType Directory -Path $staged | Out-Null
-  foreach ($entry in Get-ChildItem -LiteralPath $pluginFolder -Recurse -Force) {
-    $to = Join-Path $staged $entry.FullName.Substring($pluginFolder.TrimEnd('\').Length + 1)
-    if ($entry.PSIsContainer) { New-Item -ItemType Directory -Force -Path $to | Out-Null } else { Copy-Checked $entry.FullName $to }
-  }
+  Copy-Tree -From $pluginFolder -To $staged
   foreach ($file in $serverFiles) { Copy-Checked (Join-Path $pluginFolder "server\$file") (Join-Path $ServerDir "$file.new-$id") }
 
   # Replace, not merge, so files removed in a new version do not linger.

@@ -115,7 +115,7 @@ function writeScriptPosix(file) {
 function secretsScriptWin(save) {
   return (
     WIN_START + WIN_SWAP +
-    "function Protect($path) { & icacls.exe $path /inheritance:r /grant:r ('*' + $sid + ':F') | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'icacls' } }; " +
+    "function Protect($path) { $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User; $acl = [IO.File]::GetAccessControl($path); $acl.SetAccessRuleProtection($true, $false); foreach ($old in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($old) }; $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($owner, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow); $acl.AddAccessRule($rule); [IO.File]::SetAccessControl($path, $acl) }; " +
     "try { " +
     (save ? "$value = [Console]::In.ReadToEnd().Trim(); if (-not $value) { exit 2 }; " : "") +
     "$name = $env:HS_NAME; $target = Join-Path $dir 'secrets.json'; $text = ''; $data = New-Object PSObject; " +

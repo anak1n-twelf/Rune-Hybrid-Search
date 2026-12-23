@@ -293,7 +293,7 @@ their renewal timestamps and short reason codes (and, for this plugin's own keys
 - [Security](SECURITY.md) — Windows and POSIX file writes, key handling and how to report a vulnerability.
 - [Contributing](CONTRIBUTING.md) — license of contributions, locales and the test plan.
 - [Code of conduct](CODE_OF_CONDUCT.md).
-- [Changelog](hybrid-search/CHANGELOG.md) - 0.4.1 fixes the Windows installer check; 0.4.0 makes settings and keys safer, lets you lift quota pauses and is faster (0.3.0 moved to contract 1.22).
+- [Changelog](hybrid-search/CHANGELOG.md) - 0.4.2 fixes Windows installer and ACL edge cases; 0.4.0 makes settings and keys safer, lets you lift quota pauses and is faster (0.3.0 moved to contract 1.22).
 
 ## Development
 

@@ -14,7 +14,7 @@ const dirs = [];
 test.after(() => dirs.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
 
 function fresh() {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hybrid-search-install-")));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hybrid-search-install-")));
   dirs.push(base);
   const at = (...parts) => path.join(base, ...parts);
   fs.mkdirSync(at("source"));
