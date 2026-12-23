@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 - 2026-12-22
+
+- **UI fake checks the .NET ACL:** the fake process assertion now expects the user-only `FileSystemAccessRule` from 0.4.2 instead of `icacls`.
+
 ## 0.4.2 - 2026-12-22
 
 - **Windows security and installer edge cases:** the secrets file now receives an exact protected ACL for the current user through .NET instead of `icacls`; the installer copies files by relative names so 8.3 short paths from CI temp folders cannot break it; and the junction test resolves canonical paths.

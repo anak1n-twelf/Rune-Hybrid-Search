@@ -559,7 +559,7 @@ async function main() {
     assert.strictEqual(readBack.mode, "fallback");
   });
 
-  await test("files: saveKey sends the value only by stdin, with icacls ACL", async () => {
+  await test("files: saveKey sends the value only by stdin, with a user-only ACL", async () => {
     fh.processCalls.length = 0;
     await files.saveKey("BRAVE_SEARCH_API_KEY", "  " + SECRET + "  ");
     assert.strictEqual(fh.processCalls.length, 1);
@@ -569,8 +569,9 @@ async function main() {
     assert.ok(!JSON.stringify(call.env).includes(SECRET), "secret must not be in env");
     assert.strictEqual(call.env.HS_NAME, "BRAVE_SEARCH_API_KEY");
     const script = call.args[3];
-    assert.ok(script.includes("icacls"), script);
-    assert.ok(script.includes("/inheritance:r /grant:r"), script);
+    assert.ok(script.includes("SetAccessRuleProtection($true, $false)"), script);
+    assert.ok(script.includes("FileSystemAccessRule"), script);
+    assert.ok(script.includes("GetCurrent().User"), script);
     assert.ok(script.includes("HS_NAME"), script);
     const before = fh.processCalls.length;
     await assert.rejects(() => files.saveKey("BRAVE_SEARCH_API_KEY", "   "));
@@ -595,7 +596,7 @@ async function main() {
     const toml = fs.readFileSync(path.join(__dirname, "..", "plugin.toml"), "utf8");
     assert.ok(toml.includes('id = "hybrid-search"'), toml);
     assert.ok(toml.includes('name = "Hybrid Search"'), toml);
-    assert.ok(toml.includes('version = "0.4.2"'), toml);
+    assert.ok(toml.includes('version = "0.4.3"'), toml);
     assert.ok(toml.includes('contract = "1.22"'), toml);
     assert.ok(toml.includes('capabilities = ["process", "server-write"]'), toml);
   });
