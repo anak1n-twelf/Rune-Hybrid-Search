@@ -1,14 +1,16 @@
 // Hybrid Search server tests: node:test, mocked fetch/query, no real network.
 import { after, test } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   DEFAULTS,
   DEFAULT_QUOTA_COOLDOWN_MS,
+  MAX_COOLDOWN_MS,
   apiKey,
   braveSearch,
+  classifyQuotaExhaustion,
   createRouter,
   firecrawlExtract,
   jinaExtract,
@@ -986,4 +988,136 @@ test("all providers paused by quota fails with the paused ids and reset times, n
   })
   const rawLast = readFileSync(join(testDir, "last.json"), "utf8")
   assert.ok(!rawLast.includes("another secret"))
+})
+
+test("a renewal date years away pauses for 35 days at most, also when it is already on disk", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const quota = classifyQuotaExhaustion("exa", { status: 402, message: 'insufficient_credits "resets_at":"2099-01-01T00:00:00Z"' }, now)
+  assert.equal(quota.until, now + MAX_COOLDOWN_MS)
+
+  writeConfig(baseConfig())
+  writeJson("cooldowns.json", { version: 1, providers: { exa: { until: Date.parse("2099-01-01"), recordedAt: now } } })
+  const query = async () => ({ data: { results: [{ url: "https://a.example/1" }] } })
+  await assert.rejects(createRouter({ query, now: () => now + 1000 }).execute({ query: "q" }), /quota paused until/)
+  const rows = await createRouter({ query, now: () => now + MAX_COOLDOWN_MS + 1 }).execute({ query: "q" })
+  assert.equal(rows.length, 1)
+})
+
+test("a pause ends with the key that caused it, and the file does not hold the key", async () => {
+  freshDir()
+  writeConfig(baseConfig({ search: [{ id: "brave", enabled: true }, { id: "exa", enabled: true }] }))
+  writeJson("secrets.json", { BRAVE_SEARCH_API_KEY: "made-up-old" })
+  const keysSeen = []
+  const { fetchImpl } = makeFetch(async ({ opts }) => {
+    keysSeen.push(header(opts, "x-subscription-token"))
+    return keysSeen.at(-1) === "made-up-old"
+      ? fakeResponse({ error: { code: "QUOTA_LIMITED" } }, { status: 429 })
+      : fakeResponse(braveBody([{ url: "https://a.example/brave" }]))
+  })
+  const router = createRouter({ query: async () => ({ data: { results: [{ url: "https://a.example/exa" }] } }), fetchImpl })
+  await router.execute({ query: "q1" })
+  await router.execute({ query: "q2" })
+  assert.deepEqual(keysSeen, ["made-up-old"])
+  assert.ok(!readFileSync(join(testDir, "cooldowns.json"), "utf8").includes("made-up"))
+  writeJson("secrets.json", { BRAVE_SEARCH_API_KEY: "made-up-new" })
+  assert.equal((await router.execute({ query: "q3" }))[0].url, "https://a.example/brave")
+  assert.deepEqual(keysSeen, ["made-up-old", "made-up-new"])
+})
+
+test("retry.json lifts a pause of 0.3.0, and only pauses recorded before it", async () => {
+  freshDir()
+  writeConfig(baseConfig())
+  const now = Date.now()
+  const pause = (recordedAt) => writeJson("cooldowns.json", { version: 1, providers: { exa: { until: now + 60000, recordedAt } } })
+  const router = createRouter({ query: async () => ({ data: { results: [{ url: "https://a.example/1" }] } }), now: () => now })
+  pause(now - 5000)
+  await assert.rejects(router.execute({ query: "q" }), /quota paused/)
+  writeJson("retry.json", { version: 1, providers: { exa: now - 1000 } })
+  assert.equal((await router.execute({ query: "q" })).length, 1)
+  pause(now - 500)
+  await assert.rejects(router.execute({ query: "q" }), /quota paused/)
+})
+
+test("a cooldowns.json from 0.3.0 still loads; a far-future one without recordedAt no longer pauses", async () => {
+  freshDir()
+  const now = Date.now()
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }] }))
+  writeJson("cooldowns.json", { version: 1, providers: { exa: { until: now + 60000, reason: "HTTP 402", status: 402 } } })
+  await assert.rejects(createRouter({ query: async () => { throw new Error("paused provider was called") }, now: () => now }).execute({ query: "q" }), /quota paused/)
+  writeJson("cooldowns.json", { version: 1, providers: { exa: { until: now + 365 * 24 * 60 * 60 * 1000 } } })
+  const rows = await createRouter({ query: async () => ({ data: { results: [{ url: "https://a.example/1" }] } }), now: () => now }).execute({ query: "q" })
+  assert.equal(rows.length, 1)
+})
+
+test("a number inside a message is not a status", async () => {
+  const classify = (text) => classifyQuotaExhaustion("tavily", { message: text })
+  assert.equal(classify("No results for 432 hz music"), null)
+  assert.equal(classify("read 402 pages"), null)
+  for (const text of ["HTTP 402", "status: 432", '"statusCode":402', "StatusCode error (402 POST https://api.example)", "402 Payment Required"]) {
+    assert.ok(classify(text), text)
+  }
+})
+
+test("two searches at once keep each other's pauses", async () => {
+  freshDir()
+  const search = (id) => ({ config: baseConfig({ search: [{ id, enabled: true }] }) })
+  let release
+  const both = new Promise((resolve) => (release = resolve))
+  let waiting = 0
+  const query = async () => {
+    if (++waiting === 2) release()
+    await both
+    throw new Error("HTTP 402 insufficient credits")
+  }
+  await Promise.allSettled(["exa", "tavily"].map((id) => createRouter({ ...search(id), query }).execute({ query: "q" })))
+  assert.deepEqual(Object.keys(readCooldownsFile()).sort(), ["exa", "tavily"])
+})
+
+test("a write that fails leaves no temporary file", async () => {
+  freshDir()
+  writeConfig(baseConfig())
+  mkdirSync(join(testDir, "last.json", "inside"), { recursive: true })
+  await createRouter({ query: async () => ({ data: { results: [{ url: "https://a.example/1" }] } }) }).execute({ query: "q" })
+  assert.deepEqual(readdirSync(testDir).filter((name) => name.endsWith(".tmp")), [])
+})
+
+test("a cancelled search stops at once, tries nobody else and records nothing", async () => {
+  freshDir()
+  writeConfig(baseConfig({ search: [{ id: "exa", enabled: true }, { id: "tavily", enabled: true }] }))
+  const controller = new AbortController()
+  const calls = []
+  const query = ({ providerID }) => {
+    calls.push(providerID)
+    return new Promise(() => {})
+  }
+  const running = createRouter({ query }).execute({ query: "q" }, { signal: controller.signal })
+  controller.abort()
+  await assert.rejects(running, /cancelled/)
+  assert.deepEqual(calls, ["exa"])
+  assert.equal(existsSync(join(testDir, "last.json")), false)
+})
+
+test("jina receives the route of a page that lives after the #", async () => {
+  freshDir()
+  const { fetchImpl, calls } = makeFetch(async () => fakeResponse({ data: { content: "text" } }))
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    await jinaExtract("https://a.example/app#/docs")
+    await jinaExtract("https://a.example/page#part")
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.equal(calls[0].opts.method, "POST")
+  assert.equal(JSON.parse(calls[0].opts.body).url, "https://a.example/app#/docs")
+  assert.equal(calls[1].opts.method, "GET")
+})
+
+test("each project searches through its own connection, and the plugin package is pinned", () => {
+  const server = new URL("../server/", import.meta.url)
+  assert.doesNotMatch(readFileSync(new URL("index.ts", server), "utf8"), /^(?:let|var)\b/m)
+  const pkg = JSON.parse(readFileSync(new URL("package.json", server), "utf8"))
+  assert.match(pkg.dependencies["@opencode/plugin"], /^\d+\.\d+\.\d+$/)
+  assert.ok(readFileSync(new URL("../plugin.toml", server), "utf8").includes(`version = "${pkg.version}"`))
 })

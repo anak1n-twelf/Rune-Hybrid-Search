@@ -1,8 +1,8 @@
 // Hybrid Search core: config, routing and extractors for OpenCode.
 // No dependencies. Keys come from env or secrets.json in configDir().
 
-import { randomUUID } from "node:crypto"
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -14,7 +14,17 @@ const TINYFETCH_ENDPOINT = "https://api.fetch.tinyfish.ai"
 
 export const SEARCH_TIMEOUT_MS = 25000
 export const DEFAULT_QUOTA_COOLDOWN_MS = 60 * 60 * 1000
-const COOLDOWN_FILE = "cooldowns.json"
+// No plan renews less often than monthly: a later date is a provider error, never a reason to pause for years.
+export const MAX_COOLDOWN_MS = 35 * 24 * 60 * 60 * 1000
+const KEY_MARK_RE = /^(?:none|[0-9a-f]{16})$/
+// Provider ids this plugin calls itself -> the key each one uses.
+const COOLDOWN_KEYS = {
+  brave: "BRAVE_SEARCH_API_KEY",
+  firecrawl: "FIRECRAWL_API_KEY",
+  jina: "JINA_API_KEY",
+  tavily: "TAVILY_API_KEY",
+  tinyfetch: "TINYFISH_API_KEY",
+}
 
 const ALLOWED_KEYS = new Set([
   "BRAVE_SEARCH_API_KEY",
@@ -124,32 +134,89 @@ export function loadConfig() {
   }
 }
 
-export function apiKey(name) {
-  if (!ALLOWED_KEYS.has(name)) return undefined
-  if (process.env[name]) return process.env[name]
-  try {
-    const secrets = readJson(join(configDir(), "secrets.json"))
+// Reads secrets.json at most once: one search looks keys up for every URL and extractor.
+function keyReader() {
+  let secrets
+  return (name) => {
+    if (!ALLOWED_KEYS.has(name)) return undefined
+    if (process.env[name]) return process.env[name]
+    if (secrets === undefined) {
+      try {
+        secrets = readJson(join(configDir(), "secrets.json"))
+      } catch {
+        secrets = null
+      }
+    }
     const value = secrets?.[name]
     return typeof value === "string" && value.length > 0 ? value : undefined
-  } catch {
-    return undefined
+  }
+}
+
+export function apiKey(name) {
+  return keyReader()(name)
+}
+
+// Windows refuses a rename for a moment while another process (a reader, an antivirus) has the target open.
+const BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"])
+
+function pauseSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+// Writes configDir()/<base>.json through a temporary file, which never outlives a failed write.
+function writeJsonFile(base, value) {
+  const dir = configDir()
+  mkdirSync(dir, { recursive: true })
+  const tmp = join(dir, `${base}.${randomUUID()}.tmp`)
+  try {
+    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8")
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        renameSync(tmp, join(dir, `${base}.json`))
+        return
+      } catch (err) {
+        if (attempt >= 3 || !BUSY_CODES.has(err?.code)) throw err
+        pauseSync(15)
+      }
+    }
+  } catch (err) {
+    try { unlinkSync(tmp) } catch { /* never created */ }
+    throw err
   }
 }
 
 // --- small helpers ---
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    let timer
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", done)
+      resolve()
+    }
+    timer = setTimeout(done, ms)
+    if (signal?.aborted) done()
+    else signal?.addEventListener?.("abort", done, { once: true })
+  })
 }
 
-function timeoutSignal(ms) {
+// Aborts after ms, or as soon as `parent` (the caller's own signal, when there is one) does.
+function timeoutSignal(ms, parent) {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    return AbortSignal.timeout(ms)
+    if (!parent) return AbortSignal.timeout(ms)
+    if (typeof AbortSignal.any === "function") return AbortSignal.any([parent, AbortSignal.timeout(ms)])
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   if (typeof timer?.unref === "function") timer.unref()
+  if (parent?.aborted) controller.abort()
+  else parent?.addEventListener?.("abort", () => controller.abort(), { once: true })
   return controller.signal
+}
+
+function throwIfCancelled(signal) {
+  if (signal?.aborted) throw new Error("Hybrid search cancelled")
 }
 
 function resolveFetch(fetchImpl) {
@@ -211,8 +278,8 @@ function normalizeBraveRows(rows) {
   return out
 }
 
-async function braveSearchWith(query, signal, count = 8, fetchImpl) {
-  const key = apiKey("BRAVE_SEARCH_API_KEY")
+async function braveSearchWith(query, signal, count = 8, fetchImpl, keyOf = apiKey) {
+  const key = keyOf("BRAVE_SEARCH_API_KEY")
   if (!key) throw new Error("BRAVE_SEARCH_API_KEY is not configured")
   const url = new URL(BRAVE_ENDPOINT)
   url.searchParams.set("q", query)
@@ -344,10 +411,12 @@ const QUOTA_TEXT_RE = /insufficient[_\s-]*credits?|not\s+enough\s+credits?|out\s
 
 function inferStatus(text) {
   if (typeof text !== "string" || text.length === 0) return undefined
-  const explicit = /\bHTTP\s*(\d{3})\b/i.exec(text)
+  // A bare number proves nothing: messages quote queries and page text ("432 hz music").
+  const explicit = /\bHTTP(?:\/\d(?:\.\d)?)?[\s:]*(\d{3})\b/i.exec(text)
+    ?? /\bstatus(?:[\s_-]*code)?["']?\s*[:=]\s*["']?(\d{3})\b/i.exec(text)
+    // OpenCode's HTTP client: "StatusCode error (402 POST https://...)".
+    ?? /\((\d{3}) [A-Z]+ https?:/.exec(text)
   if (explicit) return Number(explicit[1])
-  const code = /\b(402|429|432|433|434)\b/.exec(text)
-  if (code) return Number(code[1])
   if (/payment\s+required/i.test(text)) return 402
   return undefined
 }
@@ -379,31 +448,29 @@ export function classifyQuotaExhaustion(id, failure, now = Date.now()) {
   if (until === undefined) until = now + DEFAULT_QUOTA_COOLDOWN_MS
   return {
     id,
-    until,
+    until: Math.min(until, now + MAX_COOLDOWN_MS),
     reason: quotaReason(text, status),
     ...(Number.isFinite(status) ? { status } : {}),
     recordedAt: now,
   }
 }
 
-function cooldownsPath() {
-  return join(configDir(), COOLDOWN_FILE)
-}
-
 function cleanCooldownEntry(entry) {
   const until = Number(entry?.until)
   if (!isRecord(entry) || !Number.isFinite(until) || until <= 0) return null
+  const recordedAt = Number.isFinite(entry.recordedAt) ? entry.recordedAt : undefined
   return {
-    until,
+    until: recordedAt === undefined ? until : Math.min(until, recordedAt + MAX_COOLDOWN_MS),
     ...(typeof entry.reason === "string" && entry.reason ? { reason: entry.reason.slice(0, 80) } : {}),
     ...(Number.isFinite(entry.status) ? { status: entry.status } : {}),
-    ...(Number.isFinite(entry.recordedAt) ? { recordedAt: entry.recordedAt } : {}),
+    ...(recordedAt !== undefined ? { recordedAt } : {}),
+    ...(typeof entry.key === "string" && KEY_MARK_RE.test(entry.key) ? { key: entry.key } : {}),
   }
 }
 
 export function readCooldowns() {
   try {
-    const raw = readJson(cooldownsPath())
+    const raw = readJson(join(configDir(), "cooldowns.json"))
     const providers = isRecord(raw?.providers) ? raw.providers : {}
     const out = {}
     for (const [id, entry] of Object.entries(providers)) {
@@ -419,33 +486,84 @@ export function readCooldowns() {
 
 export function writeCooldowns(providers) {
   try {
-    const dir = configDir()
-    mkdirSync(dir, { recursive: true })
     const clean = {}
     for (const [id, entry] of Object.entries(providers ?? {})) {
       if (!ID_RE.test(id)) continue
       const cleaned = cleanCooldownEntry(entry)
       if (cleaned) clean[id] = cleaned
     }
-    const tmp = join(dir, `cooldowns.${randomUUID()}.tmp`)
-    writeFileSync(tmp, `${JSON.stringify({ version: 1, providers: clean }, null, 2)}\n`, "utf8")
-    renameSync(tmp, cooldownsPath())
+    writeJsonFile("cooldowns", { version: 1, providers: clean })
   } catch { /* write errors are ignored */ }
 }
 
 export function activeCooldowns(providers, now = Date.now()) {
   const active = {}
   for (const [id, entry] of Object.entries(providers ?? {})) {
-    if (entry && Number.isFinite(entry.until) && entry.until > now) active[id] = entry
+    if (!entry || !Number.isFinite(entry.until) || entry.until <= now) continue
+    // Without recordedAt nothing else bounds a far-future date.
+    if (!Number.isFinite(entry.recordedAt) && entry.until > now + MAX_COOLDOWN_MS) continue
+    active[id] = entry
   }
   return active
 }
 
+// "Retry now" in the settings page writes retry.json: provider id -> when it was pressed. Each file keeps a
+// single writer, so the page never races the server over cooldowns.json.
+function readRetries() {
+  try {
+    const providers = readJson(join(configDir(), "retry.json"))?.providers
+    return isRecord(providers) ? providers : {}
+  } catch {
+    return {}
+  }
+}
+
+// Ties a pause to the key that ran out without storing anything that identifies the key: a truncated hash,
+// salted per provider and pause.
+function keyMark(id, recordedAt, keyOf) {
+  const key = keyOf(COOLDOWN_KEYS[id])
+  if (!key) return "none"
+  return createHash("sha256").update(`hybrid-search:${id}:${recordedAt}:${key}`).digest("hex").slice(0, 16)
+}
+
+// The pauses that still hold: not expired, not retried by hand and not caused by a key replaced since.
+function currentCooldowns(now, keyOf) {
+  const active = activeCooldowns(readCooldowns(), now)
+  const ids = Object.keys(active)
+  if (ids.length === 0) return active
+  const retries = readRetries()
+  for (const id of ids) {
+    const entry = active[id]
+    const retriedAt = Object.prototype.hasOwnProperty.call(retries, id) ? retries[id] : undefined
+    const retried = Number.isFinite(retriedAt) && retriedAt <= now + 60000 && retriedAt >= (entry.recordedAt ?? 0)
+    const rekeyed = entry.key !== undefined && COOLDOWN_KEYS[id] !== undefined
+      && entry.key !== keyMark(id, entry.recordedAt, keyOf)
+    if (retried || rekeyed) delete active[id]
+  }
+  return active
+}
+
+// Records a quota failure and returns the pause in force, or null when it was not a quota failure.
+// The file is read again right before writing (synchronously), so simultaneous searches keep each other's pauses.
+// `ownKey`: the failing request was made by this plugin with its own key, not by a provider built into OpenCode.
+function recordCooldown(id, failure, now, keyOf, ownKey) {
+  const quota = classifyQuotaExhaustion(id, failure, now)
+  if (!quota) return null
+  if (ownKey) quota.key = keyMark(id, quota.recordedAt, keyOf)
+  // Checked with the keys on disk now, not this search's snapshot: the key may have been replaced meanwhile.
+  const current = currentCooldowns(now, keyReader())
+  // Keep the later renewal when parallel attempts report the same exhausted provider.
+  if (current[id] && current[id].until >= quota.until) return current[id]
+  current[id] = quota
+  writeCooldowns(current)
+  return quota
+}
+
 // --- extractors: (url, signal, maxChars) -> string | undefined, never throw ---
 
-async function firecrawlExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
+async function firecrawlExtractDetailed(url, signal, maxChars = 4000, fetchImpl, keyOf = apiKey) {
   try {
-    const key = apiKey("FIRECRAWL_API_KEY")
+    const key = keyOf("FIRECRAWL_API_KEY")
     if (!key) return { text: undefined }
     const f = resolveFetch(fetchImpl)
     const body = JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true })
@@ -462,7 +580,7 @@ async function firecrawlExtractDetailed(url, signal, maxChars = 4000, fetchImpl)
           const header = Number(response.headers?.get?.("retry-after"))
           if (Number.isFinite(header) && header >= 0 && header <= 3) delay = Math.max(200, header * 1000)
         } catch { /* keep default delay */ }
-        await sleep(delay)
+        await sleep(delay, signal)
         continue
       }
       if (!responseOk(response)) {
@@ -482,12 +600,20 @@ async function firecrawlExtractWith(url, signal, maxChars = 4000, fetchImpl) {
   return (await firecrawlExtractDetailed(url, signal, maxChars, fetchImpl)).text
 }
 
-async function jinaExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
+async function jinaExtractDetailed(url, signal, maxChars = 4000, fetchImpl, keyOf = apiKey) {
   try {
-    const key = apiKey("JINA_API_KEY")
+    const key = keyOf("JINA_API_KEY")
     const headers = { Accept: "application/json" }
     if (key) headers.Authorization = `Bearer ${key}`
-    const response = await resolveFetch(fetchImpl)(`${JINA_READER}${url}`, { method: "GET", headers, signal })
+    // A client-side route ("#/docs") is never sent as part of a URL, so those pages go in the body.
+    const response = /#[!/]/.test(url)
+      ? await resolveFetch(fetchImpl)(JINA_READER, {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+          signal,
+        })
+      : await resolveFetch(fetchImpl)(`${JINA_READER}${url}`, { method: "GET", headers, signal })
     if (!responseOk(response)) {
       const bodyText = await readErrorBody(response)
       return { text: undefined, failure: failureFromResponse(response, bodyText) }
@@ -503,9 +629,9 @@ async function jinaExtractWith(url, signal, maxChars = 4000, fetchImpl) {
   return (await jinaExtractDetailed(url, signal, maxChars, fetchImpl)).text
 }
 
-async function tavilyExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
+async function tavilyExtractDetailed(url, signal, maxChars = 4000, fetchImpl, keyOf = apiKey) {
   try {
-    const key = apiKey("TAVILY_API_KEY")
+    const key = keyOf("TAVILY_API_KEY")
     const headers = { "Content-Type": "application/json", Accept: "application/json" }
     if (key) headers.Authorization = `Bearer ${key}`
     else headers["X-Tavily-Access-Mode"] = "keyless"
@@ -530,9 +656,9 @@ async function tavilyExtractWith(url, signal, maxChars = 4000, fetchImpl) {
   return (await tavilyExtractDetailed(url, signal, maxChars, fetchImpl)).text
 }
 
-async function tinyfetchExtractDetailed(url, signal, maxChars = 4000, fetchImpl) {
+async function tinyfetchExtractDetailed(url, signal, maxChars = 4000, fetchImpl, keyOf = apiKey) {
   try {
-    const key = apiKey("TINYFISH_API_KEY")
+    const key = keyOf("TINYFISH_API_KEY")
     if (!key) return { text: undefined }
     const response = await resolveFetch(fetchImpl)(TINYFETCH_ENDPOINT, {
       method: "POST",
@@ -662,9 +788,9 @@ function safeReason(err) {
   return "provider request failed"
 }
 
-// query() takes no signal: race it against AbortSignal.timeout.
-async function callWithTimeout(factory, ms) {
-  const signal = timeoutSignal(ms)
+// query() takes no signal: race it against the timeout and the caller's cancellation.
+async function callWithTimeout(factory, ms, parent) {
+  const signal = timeoutSignal(ms, parent)
   const timeoutPromise = new Promise((_, reject) => {
     const onAbort = () => reject(new Error(`timed out after ${ms}ms`))
     if (signal.aborted) onAbort()
@@ -687,9 +813,11 @@ async function enrichRows(rows, cfg, fetchImpl, options = {}) {
     rows.map(async (row, index) => {
       if (index >= limit) return undefined
       for (const entry of extractors) {
+        if (options.signal?.aborted) return undefined
         let result
         try {
-          result = await EXTRACTOR_IMPL[entry.id](row.url, timeoutSignal(cfg.timeoutMs), cfg.maxContent, fetchImpl)
+          const signal = timeoutSignal(cfg.timeoutMs, options.signal)
+          result = await EXTRACTOR_IMPL[entry.id](row.url, signal, cfg.maxContent, fetchImpl, options.keyOf)
         } catch {
           result = { text: undefined }
         }
@@ -711,11 +839,7 @@ async function enrichRows(rows, cfg, fetchImpl, options = {}) {
 
 export function writeLast(last) {
   try {
-    const dir = configDir()
-    mkdirSync(dir, { recursive: true })
-    const tmp = join(dir, `last.${randomUUID()}.tmp`)
-    writeFileSync(tmp, `${JSON.stringify(last, null, 2)}\n`, "utf8")
-    renameSync(tmp, join(dir, "last.json"))
+    writeJsonFile("last", last)
   } catch { /* write errors are ignored */ }
 }
 
@@ -735,24 +859,22 @@ export function createRouter(options = {}) {
     return normalizeConfig(raw)
   }
 
-  async function braveExecute(input) {
+  async function braveExecute(input, context) {
     const q = typeof input?.query === "string" ? input.query.trim() : ""
     if (!q) return []
     const cfg = getConfig()
-    const now = nowFn()
-    const cooldowns = activeCooldowns(readCooldowns(), now)
+    const signal = context?.signal
+    const keyOf = keyReader()
+    const cooldowns = currentCooldowns(nowFn(), keyOf)
     if (cooldowns.brave) {
       throw new Error(`Brave Search is paused until ${new Date(cooldowns.brave.until).toISOString()} (quota exhausted)`)
     }
     let rows
     try {
-      rows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS), cfg.maxResults, fetchImplOpt)
+      rows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS, signal), cfg.maxResults, fetchImplOpt, keyOf)
     } catch (err) {
-      const quota = classifyQuotaExhaustion("brave", failureFromError(err), nowFn())
-      if (quota) {
-        cooldowns.brave = quota
-        writeCooldowns(activeCooldowns(cooldowns, quota.recordedAt))
-      }
+      throwIfCancelled(signal)
+      recordCooldown("brave", failureFromError(err), nowFn(), keyOf, true)
       throw err
     }
     return rows
@@ -762,8 +884,10 @@ export function createRouter(options = {}) {
       .map((r) => toFinal(r, undefined, cfg.maxContent))
   }
 
-  async function execute(input) {
+  async function execute(input, context) {
     const startedAt = nowFn()
+    const signal = context?.signal
+    const keyOf = keyReader()
     const q = typeof input?.query === "string" ? input.query.trim() : ""
     const cfg = getConfig()
     const fetchImpl = fetchImplOpt ?? globalThis.fetch
@@ -774,7 +898,7 @@ export function createRouter(options = {}) {
     let used = null
     let finalRows = []
     let errorMessage = null
-    const cooldowns = activeCooldowns(readCooldowns(), startedAt)
+    const cooldowns = currentCooldowns(startedAt, keyOf)
     const pausedSearch = []
 
     function isPaused(id) {
@@ -785,15 +909,9 @@ export function createRouter(options = {}) {
       if (!pausedSearch.some((entry) => entry.id === id)) pausedSearch.push({ id, until: cooldowns[id].until })
     }
 
-    function pauseProvider(id, failure) {
-      const now = nowFn()
-      const quota = classifyQuotaExhaustion(id, failure, now)
-      if (!quota) return false
-      const current = cooldowns[id]
-      // Keep the later renewal when parallel attempts report the same exhausted provider.
-      if (!current || quota.until > current.until) cooldowns[id] = quota
-      writeCooldowns(activeCooldowns(cooldowns, now))
-      return true
+    function pauseProvider(id, failure, ownKey) {
+      const entry = recordCooldown(id, failure, nowFn(), keyOf, ownKey)
+      if (entry) cooldowns[id] = entry
     }
 
     function recordExtract(id, ok) {
@@ -808,14 +926,15 @@ export function createRouter(options = {}) {
     }
 
     async function runProvider(id) {
+      throwIfCancelled(signal)
       const t0 = nowFn()
       try {
         let rawRows
         if (id === "brave") {
-          rawRows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS), cfg.maxResults, fetchImpl)
+          rawRows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS, signal), cfg.maxResults, fetchImpl, keyOf)
         } else {
           if (typeof queryFn !== "function") throw new Error("websearch query is not available")
-          const r = await callWithTimeout(() => queryFn({ query: q, providerID: id }), SEARCH_TIMEOUT_MS)
+          const r = await callWithTimeout(() => queryFn({ query: q, providerID: id }), SEARCH_TIMEOUT_MS, signal)
           rawRows = extractQueryRows(r)
         }
         const rows = []
@@ -829,9 +948,10 @@ export function createRouter(options = {}) {
         tried.push({ id, ok: rows.length > 0, ms: nowFn() - t0, count: rows.length })
         return rows
       } catch (err) {
+        throwIfCancelled(signal)
         tried.push({ id, ok: false, ms: nowFn() - t0, count: 0 })
         if (!errorById.has(id)) errorById.set(id, safeReason(err))
-        pauseProvider(id, failureFromError(err))
+        pauseProvider(id, failureFromError(err), id === "brave")
         return null
       }
     }
@@ -880,8 +1000,11 @@ export function createRouter(options = {}) {
           if (cfg.mode === "hybrid") {
             const { contents, attemptsByUrl } = await enrichRows(limited, cfg, fetchImpl, {
               isPaused,
-              onQuotaFailure: (id, failure) => pauseProvider(id, failure),
+              keyOf,
+              signal,
+              onQuotaFailure: (id, failure) => pauseProvider(id, failure, true),
             })
+            throwIfCancelled(signal)
             for (const attempts of attemptsByUrl) {
               for (const attempt of attempts) recordExtract(attempt.id, attempt.ok)
             }
@@ -905,6 +1028,8 @@ export function createRouter(options = {}) {
         }
       }
     } catch (err) {
+      // Nobody is waiting for a cancelled search: it is not a failure to report in last.json either.
+      throwIfCancelled(signal)
       errorMessage = safeReason(err)
       if (!errorMessage.startsWith("Hybrid search failed")) {
         errorMessage = `Hybrid search failed: ${errorMessage}`

@@ -73,5 +73,10 @@
   "status.lastExtract": "Page text from {{extractors}}.",
   "status.lastError": "Last search failed ({{mode}}, {{ms}} ms): every search provider in the chain failed.",
   "key.managedSearch": "Built into OpenCode: uses the key connected there, or its free keyless mode.",
-  "key.claudeLogin": "Uses your Claude Code sign-in."
+  "key.claudeLogin": "Uses your Claude Code sign-in.",
+  "action.retry": "Retry now",
+  "action.retryProvider": "Retry {{provider}} now",
+  "error.configInvalid": "config.json is damaged, so it cannot be changed from here. Fix or delete the file, then refresh.",
+  "error.secretsUnusable": "secrets.json cannot be read. It was left as it was, so no key is lost; fix or delete the file, then refresh.",
+  "error.retry": "The pause could not be lifted."
 }

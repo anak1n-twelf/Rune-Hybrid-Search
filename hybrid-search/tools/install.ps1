@@ -55,33 +55,112 @@ foreach ($needed in @("init.js", "server\index.ts", "server\core.js", "server\pa
   }
 }
 
-$target = Join-Path $PluginsDir "hybrid-search"
-if (Test-Path $target) {
-  $item = Get-Item -LiteralPath $target -Force
-  if ($item.FullName -eq (Get-Item -LiteralPath $pluginFolder).FullName) {
-    throw "Run the installer from a separate checkout or extracted zip."
+# The folder a path really leads to, with the junctions and symlinks of every ancestor followed. Parts that do
+# not exist yet are kept as given.
+function Get-RealPath {
+  param([string]$Path)
+  $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+  for ($hop = 0; $hop -lt 32; $hop++) {
+    $followed = $false
+    for ($dir = $full; $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
+      $entry = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+      if (-not $entry -or -not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $entry.Target) { continue }
+      $to = [string]@($entry.Target)[0]
+      if (-not [IO.Path]::IsPathRooted($to)) { $to = Join-Path ([IO.Path]::GetDirectoryName($dir)) $to }
+      $full = [IO.Path]::GetFullPath($to.TrimEnd('\') + $full.Substring($dir.Length))
+      $followed = $true
+      break
+    }
+    if (-not $followed) { return $full.TrimEnd('\') }
   }
+  throw "$Path goes through too many links."
+}
+
+function Test-Overlap {
+  param([string]$One, [string]$Other)
+  $a = $One + '\'
+  $b = $Other + '\'
+  return $a.StartsWith($b, [StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)
+}
+
+$target = Join-Path $PluginsDir "hybrid-search"
+if (Test-Path -LiteralPath $target) {
+  $item = Get-Item -LiteralPath $target -Force
   if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw "$target is a junction (development setup). Update that checkout instead of overwriting it."
   }
 }
-if (Test-Path $ServerDir) {
-  $serverItem = Get-Item $ServerDir -Force
+if (Test-Path -LiteralPath $ServerDir) {
+  $serverItem = Get-Item -LiteralPath $ServerDir -Force
   if ($serverItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw "$ServerDir is a junction (development setup). Update that checkout instead of overwriting it."
   }
 }
 
-# Replace, not merge, so files removed in a new version do not linger.
-if (Test-Path $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-New-Item -ItemType Directory -Force $target | Out-Null
-Copy-Item (Join-Path $pluginFolder "*") $target -Recurse -Force
-Write-Host "Installed the Rune plugin at $target"
-
-New-Item -ItemType Directory -Force $ServerDir | Out-Null
-foreach ($file in @("index.ts", "core.js", "package.json")) {
-  Copy-Item (Join-Path $pluginFolder "server\$file") $ServerDir -Force
+$realSource = Get-RealPath $pluginFolder
+if ((Test-Overlap $realSource (Get-RealPath $target)) -or (Test-Overlap $realSource (Get-RealPath $ServerDir))) {
+  throw "Run the installer from a separate checkout or extracted zip."
 }
+
+function Copy-Checked {
+  param([string]$From, [string]$To)
+  Copy-Item -LiteralPath $From -Destination $To -Force
+  if ((Get-FileHash -LiteralPath $From).Hash -ne (Get-FileHash -LiteralPath $To).Hash) { throw "$To was not copied correctly." }
+}
+
+# Everything is copied and checked before anything installed is touched; then it is only renames, undone if one
+# fails. The new and old folders wait beside the plugins folder, not in it, where Rune would load them.
+$id = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+New-Item -ItemType Directory -Force -Path $PluginsDir, $ServerDir | Out-Null
+$realPlugins = Get-RealPath $PluginsDir
+$beside = [IO.Path]::GetDirectoryName($realPlugins)
+if (-not $beside) { throw "$PluginsDir must be a folder, not a drive." }
+$staged = Join-Path $beside "hybrid-search-new-$id"
+$previous = Join-Path $beside "hybrid-search-old-$id"
+$serverFiles = @("index.ts", "core.js", "package.json")
+$undo = New-Object System.Collections.Stack
+try {
+  New-Item -ItemType Directory -Path $staged | Out-Null
+  foreach ($entry in Get-ChildItem -LiteralPath $pluginFolder -Recurse -Force) {
+    $to = Join-Path $staged $entry.FullName.Substring($pluginFolder.TrimEnd('\').Length + 1)
+    if ($entry.PSIsContainer) { New-Item -ItemType Directory -Force -Path $to | Out-Null } else { Copy-Checked $entry.FullName $to }
+  }
+  foreach ($file in $serverFiles) { Copy-Checked (Join-Path $pluginFolder "server\$file") (Join-Path $ServerDir "$file.new-$id") }
+
+  # Replace, not merge, so files removed in a new version do not linger.
+  if (Test-Path -LiteralPath $target) {
+    [IO.Directory]::Move($target, $previous)
+    $undo.Push(@($previous, $target))
+  }
+  [IO.Directory]::Move($staged, $target)
+  $undo.Push(@($target, $staged))
+  foreach ($file in $serverFiles) {
+    $to = Join-Path $ServerDir $file
+    if (Test-Path -LiteralPath $to) {
+      [IO.File]::Move($to, "$to.old-$id")
+      $undo.Push(@("$to.old-$id", $to))
+    }
+    [IO.File]::Move("$to.new-$id", $to)
+    $undo.Push(@($to, "$to.new-$id"))
+  }
+  $undo.Clear()
+} finally {
+  # Holds something only when a step failed: put every rename back, last one first.
+  while ($undo.Count -gt 0) {
+    $step = $undo.Pop()
+    try { [IO.Directory]::Move($step[0], $step[1]) } catch { Write-Warning "Could not move $($step[0]) back to $($step[1]): $($_.Exception.Message)" }
+  }
+  $leftovers = @($staged) + @($serverFiles | ForEach-Object { Join-Path $ServerDir "$_.new-$id" })
+  # The previous version is deleted only once the new one is in its place.
+  if (Test-Path -LiteralPath (Join-Path $target "plugin.toml")) { $leftovers += $previous }
+  foreach ($file in $serverFiles) {
+    if (Test-Path -LiteralPath (Join-Path $ServerDir $file)) { $leftovers += Join-Path $ServerDir "$file.old-$id" }
+  }
+  foreach ($path in $leftovers) {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Continue }
+  }
+}
+Write-Host "Installed the Rune plugin at $target"
 Write-Host "Installed the server component at $ServerDir"
 
 # opencode.json(c) is yours: warn about a "websearch" key that points elsewhere, never edit it.

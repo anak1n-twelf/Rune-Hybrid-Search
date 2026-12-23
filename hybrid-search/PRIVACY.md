@@ -17,7 +17,7 @@ A web search is a request to somebody else's service. The plugin sends exactly w
   (`api.search.brave.com`).
 - **Result URLs** go to the extractors, only in hybrid mode: the first N result URLs (N is "Pages to read", default
   3, range 0–5) are sent to your enabled extractors in order — Firecrawl (`api.firecrawl.dev`), Jina Reader
-  (`r.jina.ai`, the URL is appended to the request), Tavily Extract (`api.tavily.com`) or TinyFetch
+  (`r.jina.ai`, the URL is appended to the request, or sent in its body when it has a `#/` route), Tavily Extract (`api.tavily.com`) or TinyFetch
   (`api.fetch.tinyfish.ai`) — until one of them returns page text for that URL. If every extractor fails for a URL,
   its search snippet is kept instead.
 - **Extracted page text** comes back as the `content` of the web-search results, which is the point of the plugin.
@@ -28,14 +28,15 @@ does not control it.
 
 ## What stays on your machine
 
-Four files in the shared folder above:
+Five files in the shared folder above:
 
 | File | Written by | Read by | Contents |
 | --- | --- | --- | --- |
 | `config.json` | The Rune settings page | The server, on **every** search | Mode, single provider, ordered `{id, enabled}` search and extractor lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults`. No secrets. |
 | `secrets.json` | The Rune settings page | The server | Only the five keys below. |
 | `last.json` | The server, after each router search | The Rune settings page | A summary only: see below. |
-| `cooldowns.json` | The server, when a provider reports quota or credit exhaustion | The server, on every search | Paused provider ids with their `until` renewal timestamp, a short reason code, HTTP status and `recordedAt`. No query, URLs or keys. |
+| `cooldowns.json` | The server, when a provider reports quota or credit exhaustion | The server, on every search | Paused provider ids with their `until` renewal timestamp, a short reason code, HTTP status and `recordedAt`. For a key stored by this plugin, also a short hash of it, salted per pause and cut to 16 characters, used only to notice that the key was replaced. No query, URLs or keys. |
+| `retry.json` | The Rune settings page, when you lift a pause or replace the key of a paused provider | The server, while a provider is paused | Provider ids with the time their pause was lifted. |
 
 ### Keys (`secrets.json`)
 
@@ -45,7 +46,8 @@ Four files in the shared folder above:
   the copy in `secrets.json`; an environment variable with that name is untouched and keeps applying.
 - The settings page sends a key value to disk **only on stdin** — never in command arguments, never in the helper
   command's environment — and writes the file with user-only permissions: an ACL restricted to your user on Windows
-  (`icacls … /inheritance:r /grant:r "%USERNAME%:F"`), `chmod 600` on POSIX.
+  (`icacls … /inheritance:r /grant:r "*<your SID>:F"`), mode `600` on POSIX. The permissions are set before the keys
+  are written, and a `secrets.json` that cannot be read is left untouched.
 - The page **never shows a key value**. It asks only "does this key exist, and where (environment or file)?" and draws
   that status word. Key fields are masked (`secure: true`).
 - `secrets.json` is plain JSON, not encrypted. The permissions above are the protection; anyone who can read the file

@@ -66,6 +66,8 @@ Module._load = function (request) {
 };
 
 const i18n = {
+  Locale: () => ({ id: "en", tag: "en-US" }),
+  Date: (ms, style) => style + ":" + ms,
   T(key, args) {
     const value = locale[key];
     if (typeof value !== "string") {
@@ -79,6 +81,9 @@ const i18n = {
     );
   },
 };
+
+// Every render rebuilds, so a tree always shows the current state; settings.test.js covers the memo.
+const view = { dark: false, Memo: (key, version, build) => build() };
 
 function makeHostSignal() {
   const listeners = [];
@@ -199,20 +204,27 @@ function makeCtx(options) {
         fileKeys.delete(env.HS_NAME);
         return { ok: true, code: 0, stdout: "", stderr: "" };
       }
-      if (script.includes("$result")) {
+      let stdout = "";
+      const emit = (name, state, text) => {
+        stdout += "<<HS:" + name + ":" + state + ">>\n" + text + "\n";
+      };
+      if (script.includes("'config.json'")) {
+        emit("config", configText === "" ? "missing" : "ok", configText);
+      }
+      if (script.includes("'last.json'")) {
+        emit("last", lastObj ? "ok" : "missing", lastObj ? JSON.stringify(lastObj) : "");
+      }
+      if (script.includes("'retry.json'")) {
+        emit("retry", "missing", "");
+      }
+      if (script.includes("'secrets.json'")) {
         const out = {};
         for (const name of KEY_NAMES) {
           out[name] = envKeys.has(name) ? "env" : fileKeys.has(name) ? "file" : "none";
         }
-        return { ok: true, code: 0, stdout: JSON.stringify(out), stderr: "" };
+        emit("keys", fileKeys.size > 0 ? "ok" : "missing", JSON.stringify(out));
       }
-      if (script.includes("last.json")) {
-        return { ok: true, code: 0, stdout: lastObj ? JSON.stringify(lastObj) : "", stderr: "" };
-      }
-      if (script.includes("config.json")) {
-        return { ok: true, code: 0, stdout: configText, stderr: "" };
-      }
-      return { ok: true, code: 0, stdout: "", stderr: "" };
+      return { ok: true, code: 0, stdout: stdout, stderr: "" };
     },
   };
 
@@ -536,7 +548,7 @@ async function main() {
     assert.deepStrictEqual(call.args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]);
     const script = call.args[3];
     assert.ok(script.includes("config.json.tmp"), script);
-    assert.ok(script.includes("Move-Item -Force"), script);
+    assert.ok(script.includes("[IO.File]::Replace"), script);
     assert.ok(script.includes("HS_DIR"), script);
     const parsed = JSON.parse(call.env.HS_JSON);
     assert.strictEqual(parsed.mode, "fallback");
@@ -583,7 +595,7 @@ async function main() {
     const toml = fs.readFileSync(path.join(__dirname, "..", "plugin.toml"), "utf8");
     assert.ok(toml.includes('id = "hybrid-search"'), toml);
     assert.ok(toml.includes('name = "Hybrid Search"'), toml);
-    assert.ok(toml.includes('version = "0.3.0"'), toml);
+    assert.ok(toml.includes('version = "0.4.0"'), toml);
     assert.ok(toml.includes('contract = "1.22"'), toml);
     assert.ok(toml.includes('capabilities = ["process", "server-write"]'), toml);
   });
@@ -603,21 +615,21 @@ async function main() {
       page.entries.map((entry) => entry.id),
       ["status", "mode", "search", "extract", "keys", "test"],
     );
-    let tree = page.render(undefined, 420);
+    let tree = page.render(view, 420);
     await tick();
-    tree = page.render(undefined, 420);
+    tree = page.render(view, 420);
     await tick();
     const lists = collect(tree, "settingsList").map((n) => n.props.title);
     for (const key of ["status.title", "mode.title", "search.title", "extract.title", "keys.title", "test.title"]) {
       assert.ok(lists.includes(locale[key]), key + " missing in " + lists.join(" | "));
     }
-    tree = page.render(undefined, 420);
+    tree = page.render(view, 420);
     assert.ok(texts(tree).join("\n").includes(locale["page.intro"]));
     assert.ok(propStrings(tree).includes(locale["status.active"]), "hybrid provider means Active");
   });
 
   await test("render: native controls, secure key fields, no value drawn", async () => {
-    const tree = page.render(undefined, 420);
+    const tree = page.render(view, 420);
     await tick();
     const fields = collect(tree, "field").filter((f) => String(f.props.key).startsWith("hs-key-field-"));
     assert.strictEqual(fields.length, 5);
@@ -636,10 +648,10 @@ async function main() {
   });
 
   await test("mode: single shows a provider select and hides extractors; hybrid restores them", async () => {
-    let tree = page.render(undefined, 420);
+    let tree = page.render(view, 420);
     await tick();
     await byKey(tree, "select", "hs-mode-select").props.onChange({ value: "single" });
-    tree = page.render(undefined, 420);
+    tree = page.render(view, 420);
     await tick();
     assert.ok(byKey(tree, "select", "hs-single-select"), "single provider select");
     assert.ok(
@@ -647,22 +659,22 @@ async function main() {
       "extractors are hybrid-only",
     );
     await byKey(tree, "select", "hs-mode-select").props.onChange({ value: "hybrid" });
-    tree = page.render(undefined, 420);
+    tree = page.render(view, 420);
     await tick();
     assert.ok(byKey(tree, "select", "hs-enrich-select"), "extractors back in hybrid mode");
   });
 
   await test("order: switch and move persist through writeConfig", async () => {
-    let tree = page.render(undefined, 420);
+    let tree = page.render(view, 420);
     await tick();
     const searchIds = () =>
-      collect(page.render(undefined, 420), "settingsRow")
+      collect(page.render(view, 420), "settingsRow")
         .map((n) => n.props.id)
         .filter((id) => typeof id === "string" && id.startsWith("hs-search-"));
     const initial = searchIds();
     assert.ok(initial.includes("hs-search-parallel"), "server providers are merged: " + initial.join(","));
 
-    const sw = byKey(page.render(undefined, 420), "switch", "hs-search-sw-parallel");
+    const sw = byKey(page.render(view, 420), "switch", "hs-search-sw-parallel");
     assert.strictEqual(sw.props.checked, false, "new server providers start disabled");
     uh.processCalls.length = 0;
     await sw.props.onChange({ checked: true });
@@ -672,19 +684,19 @@ async function main() {
       "toggle wrote the config",
     );
 
-    const up = byKey(page.render(undefined, 420), "iconButton", "hs-search-up-parallel");
+    const up = byKey(page.render(view, 420), "iconButton", "hs-search-up-parallel");
     await up.props.onPress();
     const after = searchIds();
     assert.ok(after.indexOf("hs-search-parallel") < after.indexOf("hs-search-exa"), after.join(","));
   });
 
   await test("test: Probar posts to /api/websearch as hybrid, then reads last.json", async () => {
-    let tree = page.render(undefined, 420);
+    let tree = page.render(view, 420);
     await tick();
     byKey(tree, "field", "hs-test-query-field").props.editor.SetText("  hello hybrid  ");
     uh.serverCalls.length = 0;
     uh.processCalls.length = 0;
-    const button = byKey(page.render(undefined, 420), "button", "hs-test-run-button");
+    const button = byKey(page.render(view, 420), "button", "hs-test-run-button");
     await button.props.onPress();
     const posts = uh.serverCalls.filter((c) => c.method === "POST");
     assert.strictEqual(posts.length, 1);
@@ -694,7 +706,7 @@ async function main() {
       uh.processCalls.some((c) => c.args.join(" ").includes("last.json")),
       "readLast ran through Process after the POST",
     );
-    tree = page.render(undefined, 420);
+    tree = page.render(view, 420);
     await tick();
     const shown = propStrings(tree).join("\n") + texts(tree).join("\n");
     assert.ok(shown.includes("1 result(s)"), shown);
@@ -733,9 +745,9 @@ async function main() {
     const rh = makeCtx();
     init(rh.ctx);
     const rpage = rh.pages[0];
-    rpage.render(undefined, 420);
+    rpage.render(view, 420);
     await tick();
-    rpage.render(undefined, 420);
+    rpage.render(view, 420);
     await tick();
     const providerGets = () =>
       rh.serverCalls.filter((c) => c.method === "GET" && c.path === "/api/websearch/provider").length;
@@ -753,7 +765,16 @@ async function main() {
     rh.setRoute({ kind: "settings", settingsPage: "hybrid-search" });
     rh.signals.visibilityChanged.Fire(true);
     await tick();
-    assert.strictEqual(providerGets(), base + 2, "window visible refreshes");
+    assert.strictEqual(providerGets(), base + 1, "what was just read is not read again");
+    const realNow = Date.now;
+    Date.now = () => realNow() + 60 * 1000;
+    try {
+      rh.signals.visibilityChanged.Fire(true);
+      await tick();
+    } finally {
+      Date.now = realNow;
+    }
+    assert.strictEqual(providerGets(), base + 2, "window visible after a while refreshes");
 
     rh.signals.visibilityChanged.Fire(false);
     await tick();
@@ -770,8 +791,8 @@ async function main() {
   });
 
   await test("status: paused providers show badges with their renewal time", async () => {
-    const untilBrave = 1790000000000;
-    const untilTavily = 1790000060000;
+    const untilBrave = Date.now() + 20 * 24 * 60 * 60 * 1000;
+    const untilTavily = Date.now() + 21 * 24 * 60 * 60 * 1000;
     const sh = makeCtx({
       last: {
         at: 1765630000000,
@@ -788,18 +809,19 @@ async function main() {
         cooldowns: [
           { id: "brave", until: untilBrave, reason: "quota" },
           { id: "tavily", until: untilTavily, reason: "quota" },
+          { id: "exa", until: Date.now() - 1000, reason: "quota" },
         ],
       },
     });
     init(sh.ctx);
     const spage = sh.pages[0];
-    let tree = spage.render(undefined, 420);
+    let tree = spage.render(view, 420);
     await tick();
-    tree = spage.render(undefined, 420);
+    tree = spage.render(view, 420);
     await tick();
-    tree = spage.render(undefined, 420);
+    tree = spage.render(view, 420);
     const badges = collect(tree, "badge");
-    assert.strictEqual(badges.length, 2, "one badge per paused provider");
+    assert.strictEqual(badges.length, 2, "one badge per paused provider, none for a pause already over");
     const byKey = {};
     for (const badge of badges) {
       byKey[badge.props.key] = badge;
@@ -808,8 +830,10 @@ async function main() {
     }
     assert.ok(byKey["hs-paused-brave"], "Brave badge");
     assert.ok(byKey["hs-paused-tavily"], "Tavily badge");
-    const expectedTime = new Date(untilTavily).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    assert.ok(byKey["hs-paused-tavily"].props.text.includes(expectedTime), byKey["hs-paused-tavily"].props.text);
+    assert.ok(
+      byKey["hs-paused-tavily"].props.text.includes("monthDayTime:" + untilTavily),
+      "a renewal on another day says which: " + byKey["hs-paused-tavily"].props.text,
+    );
     const shown = propStrings(tree).join("\n");
     assert.ok(shown.includes("Brave"), "provider label in badge");
     assert.ok(shown.includes("Tavily"), "provider label in badge");
@@ -819,9 +843,9 @@ async function main() {
     const nh = makeCtx();
     init(nh.ctx);
     const npage = nh.pages[0];
-    npage.render(undefined, 420);
+    npage.render(view, 420);
     await tick();
-    const tree = npage.render(undefined, 420);
+    const tree = npage.render(view, 420);
     assert.strictEqual(collect(tree, "badge").length, 0);
   });
 

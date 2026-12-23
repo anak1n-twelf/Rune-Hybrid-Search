@@ -48,9 +48,9 @@ which extractors contributed. That summary comes from `last.json`, which holds i
 Order is behaviour. Each row has a switch and **move up / move down** buttons: the search list is tried top to
 bottom until one provider returns at least one result, and in hybrid mode each of the first URLs is offered to the
 extractors top to bottom until one returns page text (if all fail, the snippet stays). If a provider reports
-exhausted credits or quota, the server pauses it until the renewal time it reports (or one hour when it reports
-none); the paused provider keeps its switch and position, lower providers serve meanwhile, and after renewal it is
-tried again in its original slot. Providers OpenCode reports are merged into the list, disabled, when the page first loads. The extractor section appears only in hybrid mode, with
+exhausted credits or quota, the server pauses it until the renewal time it reports (one hour when it reports
+none, 35 days at most); the paused provider keeps its switch and position, lower providers serve meanwhile, and after renewal it is
+tried again in its original slot. **Retry now** lifts the pause, for example after topping up your plan; so does replacing the key that ran out. Providers OpenCode reports appear in the list, disabled, and are saved with your first change. The extractor section appears only in hybrid mode, with
 **Pages to read** (0–5) and **Max characters** per page.
 
 ### Keys that are never shown
@@ -227,7 +227,7 @@ Do not copy either half into the application directory.
 
 Rune updates the app, not its plugins: a plugin is a folder the host reads at startup, and the server component is
 three files OpenCode loads from its plugins folder. A new release replaces both and reloads. Your `config.json`,
-`secrets.json`, `last.json` and `cooldowns.json` live in the shared folder outside both install targets, so they survive — and *setting*
+`secrets.json`, `last.json`, `cooldowns.json` and `retry.json` live in the shared folder outside both install targets, so they survive — and *setting*
 changes never need an update-style restart at all, because the server reads `config.json` on every search.
 
 From a checkout:
@@ -252,7 +252,7 @@ checkout works too.
    restore your previous provider.
 4. Reload or restart Rune/OpenCode.
 
-The shared folder (`config.json`, `secrets.json`, `last.json`, `cooldowns.json`) is deliberately left behind so a reinstall keeps your
+The shared folder (`config.json`, `secrets.json`, `last.json`, `cooldowns.json`, `retry.json`) is deliberately left behind so a reinstall keeps your
 mode, order and keys; delete `~/.config/opencode/hybrid-search/` yourself only if you want those gone too.
 
 To roll back, reinstall the previous release zip — or copy back the backup saved under
@@ -263,8 +263,8 @@ To roll back, reinstall the previous release zip — or copy back the backup sav
 The query goes to the search providers you enabled (in chain modes, in order, until one answers with results), and in
 hybrid mode the first result URLs go to your enabled extractors. Locally: `config.json` has no secrets,
 `secrets.json` is written with user-only permissions and its values are never displayed, `last.json` stores no
-query and no URLs — only ids, timings, lengths and counts, and `cooldowns.json` holds paused provider ids with
-their renewal timestamps and short reason codes. There is no telemetry. Full detail:
+query and no URLs — only ids, timings, lengths and counts, `cooldowns.json` holds paused provider ids with
+their renewal timestamps and short reason codes (and, for this plugin's own keys, a short salted hash that tells whether the key changed), and `retry.json` holds providers whose pause was lifted. There is no telemetry. Full detail:
 [Privacy](hybrid-search/PRIVACY.md).
 
 ## Repository layout
@@ -293,7 +293,7 @@ their renewal timestamps and short reason codes. There is no telemetry. Full det
 - [Security](SECURITY.md) — Windows and POSIX file writes, key handling and how to report a vulnerability.
 - [Contributing](CONTRIBUTING.md) — license of contributions, locales and the test plan.
 - [Code of conduct](CODE_OF_CONDUCT.md).
-- [Changelog](hybrid-search/CHANGELOG.md) - 0.3.0 moves to contract 1.22 (0.2.1 declared the Rune 1.1.1 capabilities, 0.2.0 added automatic quota cooldowns).
+- [Changelog](hybrid-search/CHANGELOG.md) - 0.4.0 makes settings and keys safer, lets you lift quota pauses and is faster (0.3.0 moved to contract 1.22).
 
 ## Development
 
@@ -303,7 +303,7 @@ node hybrid-search/test/ui.test.js
 ```
 
 The tests mock fetch and the host services: no real network, no real home directory (the server tests point
-`HYBRID_SEARCH_DIR` at a folder they create and remove), and no real keys. `test/model-sync.test.js` also guarantees
+`HYBRID_SEARCH_DIR` at a folder they create and remove), and no real keys. `test/files.test.js` and `test/install.test.js` run the real helper and installer scripts on throwaway folders. `test/model-sync.test.js` also guarantees
 the UI model and the server normalize `config.json` identically — change one, change the other.
 
 Load the Rune half in an isolated instance (use a fresh `-Root` per run, and do not run it from inside the app you

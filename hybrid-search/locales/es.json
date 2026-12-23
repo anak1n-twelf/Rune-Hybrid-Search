@@ -73,5 +73,10 @@
   "status.lastExtract": "Texto de las páginas con {{extractors}}.",
   "status.lastError": "La última búsqueda falló ({{mode}}, {{ms}} ms): fallaron todos los buscadores de la cadena.",
   "key.managedSearch": "Integrado en OpenCode: usa la clave conectada allí o su modo gratuito sin clave.",
-  "key.claudeLogin": "Usa tu sesión de Claude Code."
+  "key.claudeLogin": "Usa tu sesión de Claude Code.",
+  "action.retry": "Reintentar ahora",
+  "action.retryProvider": "Reintentar {{provider}} ahora",
+  "error.configInvalid": "config.json está dañado y no se puede cambiar desde aquí. Corrige o borra el archivo y actualiza.",
+  "error.secretsUnusable": "No se puede leer secrets.json. Se dejó como estaba para no perder ninguna clave; corrige o borra el archivo y actualiza.",
+  "error.retry": "No se pudo quitar la pausa."
 }

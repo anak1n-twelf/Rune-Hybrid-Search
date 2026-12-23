@@ -272,7 +272,9 @@ function keyRequirement(providerId) {
 // Paused providers from last.json: search.paused (skipped) and cooldowns
 // (active at the end of the search), deduplicated by id keeping the later
 // renewal. Only ids and renewal timestamps are kept, never a reason text.
-function summarizePaused(last) {
+// With `now`, pauses already over are left out, and so are those lifted by
+// hand (`retry`: id -> when) since that search.
+function summarizePaused(last, now, retry) {
   const search = last.search && typeof last.search === "object" ? last.search : null;
   const byId = {};
   const order = [];
@@ -302,12 +304,15 @@ function summarizePaused(last) {
       add(entry);
     }
   }
-  return order.map((id) => ({ id: id, until: byId[id] }));
+  const searchedAt = typeof last.at === "number" ? last.at : 0;
+  return order
+    .filter((id) => typeof now !== "number" || (byId[id] > now && !(retry && retry[id] > searchedAt)))
+    .map((id) => ({ id: id, until: byId[id] }));
 }
 
 // Fields of last.json the page shows (ids, counts, timings; never a query or URL).
 // Returns null when there is nothing usable; the page phrases it through i18n.
-function summarizeLast(last) {
+function summarizeLast(last, now, retry) {
   if (!last || typeof last !== "object" || Array.isArray(last)) {
     return null;
   }
@@ -320,7 +325,7 @@ function summarizeLast(last) {
       }
     }
   }
-  const paused = summarizePaused(last);
+  const paused = summarizePaused(last, now, retry);
   const out = {
     mode: typeof last.mode === "string" ? last.mode : "",
     used: typeof used === "string" ? used : "",
@@ -362,14 +367,29 @@ function firstTitle(payload) {
   return first && typeof first.title === "string" ? first.title : "";
 }
 
+function providerRows(payload) {
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  return payload && Array.isArray(payload.data) ? payload.data : [];
+}
+
+// Provider id -> the name the server gives it, for those that have one.
+function extractProviderLabels(payload) {
+  const labels = {};
+  for (const item of providerRows(payload)) {
+    const id = item && typeof item === "object" ? item.id || item.providerID || item.provider : undefined;
+    if (typeof id === "string" && typeof item.name === "string" && item.name !== "") {
+      labels[id] = item.name;
+    }
+  }
+  return labels;
+}
+
 // Provider ids out of a GET /api/websearch/provider payload: array, {data:[...]},
 // string ids or {id|providerID, name} objects. "hybrid" is kept if present.
 function extractProviderIds(payload) {
-  const list = Array.isArray(payload)
-    ? payload
-    : payload && Array.isArray(payload.data)
-      ? payload.data
-      : [];
+  const list = providerRows(payload);
   const out = [];
   const seen = {};
   for (const item of list) {
@@ -405,4 +425,5 @@ module.exports = {
   resultList: resultList,
   firstTitle: firstTitle,
   extractProviderIds: extractProviderIds,
+  extractProviderLabels: extractProviderLabels,
 };

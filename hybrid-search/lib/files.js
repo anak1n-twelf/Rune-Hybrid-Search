@@ -13,128 +13,216 @@
 
 const model = require("./model");
 
-const WIN_DIR =
+// Each script fails as a whole: a step that goes wrong never reaches the next one, and exits non-zero.
+// Exit codes with a meaning of their own: 2 empty key, 3 no python3, 4 secrets.json exists but is unusable.
+const UNUSABLE = 4;
+
+const WIN_START =
+  "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; $utf8 = New-Object Text.UTF8Encoding($false); " +
   "$dir = $env:HS_DIR; if (-not $dir) { $dir = $env:HYBRID_SEARCH_DIR }; " +
-  "if (-not $dir) { $dir = Join-Path $env:USERPROFILE '.config\\opencode\\hybrid-search' }; " +
-  "New-Item -ItemType Directory -Force -Path $dir | Out-Null; $utf8 = New-Object Text.UTF8Encoding($false); ";
+  "if (-not $dir) { $dir = Join-Path $env:USERPROFILE '.config\\opencode\\hybrid-search' }; ";
 
-const POSIX_DIR =
-  'dir="${HS_DIR:-${HYBRID_SEARCH_DIR:-$HOME/.config/opencode/hybrid-search}}"; mkdir -p "$dir"; ';
+// Only the error's type is printed: a JSON error message quotes the file, and this one may hold keys.
+// ".NET" errors caught here never print their message (it may quote a key); PowerShell reports failure by exit code.
+const WIN_FAIL = "catch { [Console]::Error.WriteLine($_.Exception.GetType().FullName); exit 1 }; exit 0";
 
-const READ_CONFIG_WIN = WIN_DIR + "$p = Join-Path $dir 'config.json'; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p) }";
-const READ_CONFIG_POSIX = POSIX_DIR + 'p="$dir/config.json"; if [ -f "$p" ]; then cat "$p"; fi';
+const POSIX_START = 'dir="${HS_DIR:-${HYBRID_SEARCH_DIR:-$HOME/.config/opencode/hybrid-search}}"; ';
 
-const READ_LAST_WIN = WIN_DIR + "$p = Join-Path $dir 'last.json'; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p) }";
-const READ_LAST_POSIX = POSIX_DIR + 'p="$dir/last.json"; if [ -f "$p" ]; then cat "$p"; fi';
+const FILE_PARTS = { config: "config.json", last: "last.json", retry: "retry.json" };
 
-const WRITE_CONFIG_WIN =
-  WIN_DIR +
-  "$tmp = Join-Path $dir 'config.json.tmp'; $target = Join-Path $dir 'config.json'; " +
-  "[IO.File]::WriteAllText($tmp, $env:HS_JSON, $utf8); " +
-  "Move-Item -Force -LiteralPath $tmp -Destination $target";
-const WRITE_CONFIG_POSIX =
-  POSIX_DIR +
-  'tmp="$dir/config.json.tmp"; printf \'%s\' "$HS_JSON" > "$tmp" && mv -f "$tmp" "$dir/config.json"';
+// One process reads everything asked for. Each part is a "<<HS:name:state>>" line followed by its text;
+// state is ok, missing, unreadable or invalid, so one bad file never hides the others.
+function readScriptWin(parts) {
+  let script =
+    WIN_START +
+    "function Emit($name, $state, $text) { [Console]::Out.Write('<<HS:' + $name + ':' + $state + '>>' + [char]10 + $text + [char]10) }; " +
+    "function Load($file) { try { @('ok', [IO.File]::ReadAllText((Join-Path $dir $file))) } " +
+    "catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { @('missing', '') } catch { @('unreadable', '') } }; ";
+  for (const part of parts) {
+    script +=
+      part === "keys"
+        ? "$r = Load 'secrets.json'; $state = $r[0]; $data = $null; " +
+          "if ($state -eq 'ok' -and $r[1].Trim()) { try { $data = ConvertFrom-Json $r[1] } catch { $state = 'invalid' }; " +
+          "if ($state -eq 'ok' -and $data -isnot [Management.Automation.PSCustomObject]) { $state = 'invalid'; $data = $null } }; " +
+          "$pairs = foreach ($name in " + model.KEYS.map((name) => "'" + name + "'").join(",") + ") { " +
+          "$value = [Environment]::GetEnvironmentVariable($name); if (-not $value) { $value = [Environment]::GetEnvironmentVariable($name, 'User') }; " +
+          "$status = 'none'; if ($value) { $status = 'env' } " +
+          "elseif ($data -and $data.PSObject.Properties[$name] -and ([string]$data.PSObject.Properties[$name].Value -ne '')) { $status = 'file' }; " +
+          "[string][char]34 + $name + [char]34 + ':' + [char]34 + $status + [char]34 }; " +
+          "Emit 'keys' $state ('{' + ($pairs -join ',') + '}'); "
+        : "$r = Load '" + FILE_PARTS[part] + "'; Emit '" + part + "' $r[0] $r[1]; ";
+  }
+  return script + "exit 0";
+}
 
-const KEY_STATUS_WIN =
-  WIN_DIR +
-  "$names = @('BRAVE_SEARCH_API_KEY','FIRECRAWL_API_KEY','JINA_API_KEY','TINYFISH_API_KEY','TAVILY_API_KEY'); " +
-  "$result = @{}; $file = Join-Path $dir 'secrets.json'; $data = $null; " +
-  "if (Test-Path -LiteralPath $file) { try { $data = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json } catch { $data = $null } }; " +
-  "foreach ($name in $names) { $envVal = [Environment]::GetEnvironmentVariable($name); if (-not $envVal) { $envVal = [Environment]::GetEnvironmentVariable($name, 'User') }; " +
-  "if ($envVal) { $result[$name] = 'env' } " +
-  "elseif ($data -and $data.PSObject.Properties[$name] -and ([string]$data.PSObject.Properties[$name].Value -ne '')) { $result[$name] = 'file' } " +
-  "else { $result[$name] = 'none' } }; $result | ConvertTo-Json -Compress";
+function readScriptPosix(parts) {
+  const lines = [
+    POSIX_START,
+    "part() {",
+    '  if [ ! -e "$dir/$2" ]; then printf \'<<HS:%s:missing>>\\n\' "$1";',
+    '  elif text="$(cat "$dir/$2" 2>/dev/null)"; then printf \'<<HS:%s:ok>>\\n%s\\n\' "$1" "$text";',
+    "  else printf '<<HS:%s:unreadable>>\\n' \"$1\"; fi",
+    "}",
+  ];
+  for (const part of parts) {
+    if (part !== "keys") {
+      lines.push("part " + part + " " + FILE_PARTS[part]);
+      continue;
+    }
+    lines.push(
+      'file="$dir/secrets.json"; state=ok; out=""',
+      'if [ ! -e "$file" ]; then state=missing; elif [ ! -r "$file" ]; then state=unreadable; fi',
+      "for name in " + model.KEYS.join(" ") + "; do",
+      '  if [ -n "$(printenv "$name" || true)" ]; then st=env;',
+      '  elif [ "$state" = ok ] && grep -Eq "\\"$name\\"[[:space:]]*:[[:space:]]*\\"[^\\"]+\\"" "$file"; then st=file;',
+      "  else st=none; fi",
+      '  out="$out${out:+,}\\"$name\\":\\"$st\\""',
+      "done",
+      "printf '<<HS:keys:%s>>\\n{%s}\\n' \"$state\" \"$out\"",
+    );
+  }
+  return lines.join("\n");
+}
 
-const KEY_STATUS_POSIX = [
-  POSIX_DIR,
-  'file="$dir/secrets.json"; out="{"; first=1;',
-  'for name in BRAVE_SEARCH_API_KEY FIRECRAWL_API_KEY JINA_API_KEY TINYFISH_API_KEY TAVILY_API_KEY; do',
-  'val="$(printenv "$name" || true)";',
-  'if [ -n "$val" ]; then st=env;',
-  'elif [ -f "$file" ] && grep -Eq "\\"$name\\"[[:space:]]*:[[:space:]]*\\"[^\\"]+\\"" "$file"; then st=file;',
-  "else st=none; fi",
-  'if [ "$first" = 1 ]; then first=0; else out="$out,"; fi',
-  'out="$out\\"$name\\":\\"$st\\"";',
-  "done;",
-  "printf '%s}' \"$out\"",
-].join("\n");
+// Puts $tmp in the place of $target in one step. An existing file is swapped by the system, never deleted
+// first; a reader or an antivirus may hold it for a moment.
+const WIN_SWAP =
+  "function Swap($tmp, $target) { for ($i = 0; ; $i++) { try { " +
+  "if ([IO.File]::Exists($target)) { [IO.File]::Replace($tmp, $target, [NullString]::Value, $true) } else { [IO.File]::Move($tmp, $target) }; return " +
+  "} catch { if ($i -ge 5) { throw }; Start-Sleep -Milliseconds 60 } } }; ";
 
-// The key value arrives only on stdin; the key name only in HS_NAME.
-const SAVE_KEY_WIN =
-  WIN_DIR +
-  "$target = Join-Path $dir 'secrets.json'; $tmp = Join-Path $dir 'secrets.json.tmp'; " +
-  "$value = [Console]::In.ReadToEnd().Trim(); if (-not $value) { exit 2 }; $name = $env:HS_NAME; " +
-  "$data = New-Object PSObject; " +
-  "if (Test-Path -LiteralPath $target) { try { $data = Get-Content -Raw -LiteralPath $target | ConvertFrom-Json } catch { $data = New-Object PSObject } }; " +
-  "$prop = $data.PSObject.Properties[$name]; " +
-  "if ($prop) { $prop.Value = $value } else { $data | Add-Member -NotePropertyName $name -NotePropertyValue $value }; " +
-  "$json = $data | ConvertTo-Json -Compress; " +
-  "[IO.File]::WriteAllText($tmp, $json, $utf8); " +
-  "Move-Item -Force -LiteralPath $tmp -Destination $target; " +
-  "& icacls.exe $target /inheritance:r /grant:r \"$($env:USERNAME):F\" | Out-Null";
+// The JSON travels in HS_JSON. Every write has a temporary file of its own.
+function writeScriptWin(file) {
+  return (
+    WIN_START + WIN_SWAP +
+    "try { New-Item -ItemType Directory -Force -Path $dir | Out-Null; " +
+    "$target = Join-Path $dir '" + file + "'; $tmp = Join-Path $dir ('" + file + ".tmp-' + [Guid]::NewGuid().ToString('N')); " +
+    "try { [IO.File]::WriteAllText($tmp, $env:HS_JSON, $utf8); Swap $tmp $target } " +
+    "catch { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue; throw } } " + WIN_FAIL
+  );
+}
 
-const SAVE_KEY_POSIX = [
-  POSIX_DIR,
-  'umask 077; target="$dir/secrets.json"; tmp="$dir/secrets.json.tmp";',
-  'if ! command -v python3 >/dev/null 2>&1; then exit 3; fi;',
-  // stdin (the key value) passes straight through to python; it never touches argv, env or a temp file.
-  'HS_NAME="$HS_NAME" python3 -c \'import json, os, sys\ntarget, tmp = sys.argv[1], sys.argv[2]\nvalue = sys.stdin.read().strip()\nif not value: sys.exit(2)\ntry:\n    data = json.load(open(target, encoding="utf-8"))\n    data = data if isinstance(data, dict) else {}\nexcept Exception:\n    data = {}\ndata[os.environ.get("HS_NAME", "")] = value\nopen(tmp, "w", encoding="utf-8").write(json.dumps(data))\n\' "$target" "$tmp" || exit $?;',
-  'mv -f "$tmp" "$target"; chmod 600 "$target"',
-].join("\n");
+function writeScriptPosix(file) {
+  return (
+    POSIX_START + 'mkdir -p "$dir" || exit 1; tmp="$dir/' + file + '.tmp-$$"; ' +
+    'if printf \'%s\' "$HS_JSON" > "$tmp" && mv -f "$tmp" "$dir/' + file + '"; then exit 0; fi; rm -f "$tmp"; exit 1'
+  );
+}
 
-const DELETE_KEY_WIN =
-  WIN_DIR +
-  "$target = Join-Path $dir 'secrets.json'; $tmp = Join-Path $dir 'secrets.json.tmp'; " +
-  "if (-not (Test-Path -LiteralPath $target)) { exit 0 }; $name = $env:HS_NAME; " +
-  "try { $data = Get-Content -Raw -LiteralPath $target | ConvertFrom-Json } catch { exit 0 }; " +
-  "if ($data.PSObject.Properties[$name]) { $data.PSObject.Properties.Remove($name) }; " +
-  "$json = $data | ConvertTo-Json -Compress; " +
-  "[IO.File]::WriteAllText($tmp, $json, $utf8); " +
-  "Move-Item -Force -LiteralPath $tmp -Destination $target; " +
-  "& icacls.exe $target /inheritance:r /grant:r \"$($env:USERNAME):F\" | Out-Null";
+// The key value arrives only on stdin; the key name only in HS_NAME. A secrets.json that exists but cannot be
+// read or parsed stops the change: replacing it would lose the other keys. The temporary file is restricted to
+// the current user while it is still empty, so no key is ever written under the folder's permissions.
+function secretsScriptWin(save) {
+  return (
+    WIN_START + WIN_SWAP +
+    "function Protect($path) { & icacls.exe $path /inheritance:r /grant:r ('*' + $sid + ':F') | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'icacls' } }; " +
+    "try { " +
+    (save ? "$value = [Console]::In.ReadToEnd().Trim(); if (-not $value) { exit 2 }; " : "") +
+    "$name = $env:HS_NAME; $target = Join-Path $dir 'secrets.json'; $text = ''; $data = New-Object PSObject; " +
+    "try { $text = [IO.File]::ReadAllText($target) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { } catch { exit " + UNUSABLE + " }; " +
+    "if ($text.Trim()) { try { $data = ConvertFrom-Json $text } catch { exit " + UNUSABLE + " }; " +
+    "if ($data -isnot [Management.Automation.PSCustomObject]) { exit " + UNUSABLE + " } }; " +
+    "$prop = $data.PSObject.Properties[$name]; " +
+    (save
+      ? "if ($prop) { $prop.Value = $value } else { $data | Add-Member -NotePropertyName $name -NotePropertyValue $value }; "
+      : "if (-not $prop) { exit 0 }; $data.PSObject.Properties.Remove($name); ") +
+    "$json = $data | ConvertTo-Json -Compress -Depth 20; " +
+    "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
+    "New-Item -ItemType Directory -Force -Path $dir | Out-Null; " +
+    "$tmp = Join-Path $dir ('secrets.json.tmp-' + [Guid]::NewGuid().ToString('N')); " +
+    "try { [IO.File]::Open($tmp, [IO.FileMode]::CreateNew).Close(); Protect $tmp; [IO.File]::WriteAllText($tmp, $json, $utf8); " +
+    // Replace keeps the permissions of the file it replaces, so an old loose one is tightened first.
+    "if ([IO.File]::Exists($target)) { Protect $target }; Swap $tmp $target } " +
+    "catch { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue; throw }; " +
+    // Up to 0.3.0 a failed save could leave this one behind, keys included.
+    "Remove-Item -Force -LiteralPath ($target + '.tmp') -ErrorAction SilentlyContinue } " + WIN_FAIL
+  );
+}
 
-const DELETE_KEY_POSIX = [
-  POSIX_DIR,
-  'umask 077; target="$dir/secrets.json"; tmp="$dir/secrets.json.tmp";',
-  'if [ ! -f "$target" ]; then exit 0; fi;',
-  'if ! command -v python3 >/dev/null 2>&1; then exit 3; fi;',
-  'HS_NAME="$HS_NAME" python3 - "$target" "$tmp" <<\'HS_PY\'',
+const SECRETS_PY = [
   "import json, os, sys",
-  "target, tmp = sys.argv[1], sys.argv[2]",
-  "name = os.environ.get('HS_NAME', '')",
+  "target, op = sys.argv[1], sys.argv[2]",
+  'name = os.environ.get("HS_NAME", "")',
+  "value = sys.stdin.read().strip() if op == \"save\" else None",
+  'if value == "": sys.exit(2)',
+  "data = {}",
   "try:",
-  "    data = json.load(open(target, encoding='utf-8'))",
-  "    if not isinstance(data, dict): data = {}",
+  '    with open(target, encoding="utf-8-sig") as f: text = f.read()',
+  "    if text.strip(): data = json.loads(text)",
+  "except FileNotFoundError: pass",
+  "except Exception: sys.exit(" + UNUSABLE + ")",
+  "if not isinstance(data, dict): sys.exit(" + UNUSABLE + ")",
+  "if value is None:",
+  "    if name not in data: sys.exit(0)",
+  "    del data[name]",
+  "else: data[name] = value",
+  'tmp = target + ".tmp-" + str(os.getpid())',
+  "try:",
+  "    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)",
+  '    with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(json.dumps(data))',
+  "    os.replace(tmp, target)",
   "except Exception:",
-  "    data = {}",
-  "data.pop(name, None)",
-  "open(tmp, 'w', encoding='utf-8').write(json.dumps(data))",
-  "HS_PY",
-  'mv -f "$tmp" "$target"; chmod 600 "$target"',
+  "    try: os.unlink(tmp)",
+  "    except OSError: pass",
+  "    sys.exit(1)",
 ].join("\n");
 
-function firstJsonObject(text) {
-  const raw = typeof text === "string" ? text.trim() : "";
-  if (raw === "") {
+// stdin (the key value) passes straight through to python; it never touches argv, env or a temp file.
+function secretsScriptPosix(save) {
+  return [
+    POSIX_START + 'umask 077; target="$dir/secrets.json"',
+    save ? 'mkdir -p "$dir" || exit 1' : 'if [ ! -e "$target" ]; then exit 0; fi',
+    "if ! command -v python3 >/dev/null 2>&1; then exit 3; fi",
+    "python3 -c '" + SECRETS_PY + "' \"$target\" " + (save ? "save" : "delete") + " || exit $?",
+    // Up to 0.3.0 a failed save could leave this one behind, keys included.
+    'rm -f "$target.tmp"',
+  ].join("\n");
+}
+
+function failure(text, reason) {
+  const error = new Error(text);
+  error.reason = reason;
+  return error;
+}
+
+function parseObject(text) {
+  try {
+    const parsed = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
     return null;
   }
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch (err) {
-    const start = raw.indexOf("{");
-    const end = raw.lastIndexOf("}");
-    if (start === -1 || end <= start) {
-      return null;
-    }
-    try {
-      const parsed = JSON.parse(raw.slice(start, end + 1));
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch (err2) {
-      return null;
+}
+
+function parseParts(stdout) {
+  const out = {};
+  let current = null;
+  for (const line of String(stdout || "").split("\n")) {
+    const marker = line.trim();
+    if (marker.startsWith("<<HS:") && marker.endsWith(">>")) {
+      const fields = marker.slice(5, -2).split(":");
+      current = { state: fields[1], text: "" };
+      out[fields[0]] = current;
+    } else if (current) {
+      current.text += line + "\n";
     }
   }
+  return out;
+}
+
+// { state, value }: value only when state is "ok". An empty file holds nothing to protect, so it counts as missing.
+function objectPart(part) {
+  if (!part) {
+    return { state: "unreadable", value: null };
+  }
+  if (part.state !== "ok") {
+    return { state: part.state, value: null };
+  }
+  if (part.text.trim() === "") {
+    return { state: "missing", value: null };
+  }
+  const value = parseObject(part.text);
+  return { state: value ? "ok" : "invalid", value: value };
 }
 
 function create(deps) {
@@ -242,11 +330,8 @@ function create(deps) {
       request.stdin = opts.stdin;
     }
     const output = await service.RunAsync(request);
-    if (output && output.ok === false) {
-      throw new Error(shortError(output));
-    }
-    if (output && typeof output.code === "number" && output.code !== 0) {
-      throw new Error(shortError(output));
+    if (output && (output.ok === false || (typeof output.code === "number" && output.code !== 0))) {
+      throw failure(shortError(output), output.code === UNUSABLE ? "secrets" : "process");
     }
     return output || {};
   }
@@ -257,33 +342,71 @@ function create(deps) {
     return text !== "" ? "process failed (" + code + "): " + text : "process failed (" + code + ")";
   }
 
-  async function readConfig() {
-    const output = await run(READ_CONFIG_WIN, READ_CONFIG_POSIX, {});
-    return model.normalizeConfig(firstJsonObject(output.stdout));
+  async function readParts(parts) {
+    const output = await run(readScriptWin(parts), readScriptPosix(parts), {});
+    return parseParts(output.stdout);
   }
 
-  async function writeConfig(cfg) {
-    const normalized = model.normalizeConfig(cfg);
-    await run(WRITE_CONFIG_WIN, WRITE_CONFIG_POSIX, {
-      env: { HS_JSON: JSON.stringify(normalized) },
-    });
-    return normalized;
+  function configPart(part) {
+    const read = objectPart(part);
+    const usable = read.state === "ok" || read.state === "missing";
+    return { state: read.state, value: usable ? model.normalizeConfig(read.value) : null };
   }
 
-  async function readLast() {
-    const output = await run(READ_LAST_WIN, READ_LAST_POSIX, {});
-    return firstJsonObject(output.stdout);
-  }
-
-  async function keyStatus() {
-    const output = await run(KEY_STATUS_WIN, KEY_STATUS_POSIX, {});
-    const parsed = firstJsonObject(output.stdout) || {};
+  function keysPart(part) {
+    const parsed = (part && parseObject(part.text)) || {};
     const out = {};
     for (const name of model.KEYS) {
       const status = parsed[name];
       out[name] = status === "env" || status === "file" ? status : "none";
     }
     return out;
+  }
+
+  // Everything the settings page shows, from a single process. config, last and retry come as { state, value };
+  // state is "ok", "missing", "invalid" or "unreadable".
+  async function readAll() {
+    const parts = await readParts(["config", "last", "retry", "keys"]);
+    return {
+      config: configPart(parts.config),
+      last: objectPart(parts.last),
+      retry: objectPart(parts.retry),
+      keys: keysPart(parts.keys),
+      secretsState: parts.keys ? parts.keys.state : "unreadable",
+    };
+  }
+
+  // Defaults only when there is no config.json: a file that cannot be used is an error, never "no settings".
+  async function readConfig() {
+    const read = configPart((await readParts(["config"])).config);
+    if (!read.value) {
+      throw failure("config.json is " + read.state, read.state);
+    }
+    return read.value;
+  }
+
+  async function writeConfig(cfg) {
+    const normalized = model.normalizeConfig(cfg);
+    await run(writeScriptWin("config.json"), writeScriptPosix("config.json"), {
+      env: { HS_JSON: JSON.stringify(normalized) },
+    });
+    return normalized;
+  }
+
+  // Provider id -> when "Retry now" was pressed. The server ignores the pauses recorded before that.
+  async function writeRetry(providers) {
+    await run(writeScriptWin("retry.json"), writeScriptPosix("retry.json"), {
+      env: { HS_JSON: JSON.stringify({ version: 1, providers: providers }) },
+    });
+    return true;
+  }
+
+  async function readLast() {
+    return objectPart((await readParts(["last"])).last).value;
+  }
+
+  async function keyStatus() {
+    return keysPart((await readParts(["keys"])).keys);
   }
 
   function checkName(name) {
@@ -300,7 +423,7 @@ function create(deps) {
       throw new Error("the key value is empty; nothing was saved");
     }
     // The value travels only on stdin: never in args, never in env.
-    await run(SAVE_KEY_WIN, SAVE_KEY_POSIX, {
+    await run(secretsScriptWin(true), secretsScriptPosix(true), {
       env: { HS_NAME: name },
       stdin: clean,
     });
@@ -309,13 +432,15 @@ function create(deps) {
 
   async function deleteKey(name) {
     checkName(name);
-    await run(DELETE_KEY_WIN, DELETE_KEY_POSIX, {
+    await run(secretsScriptWin(false), secretsScriptPosix(false), {
       env: { HS_NAME: name },
     });
     return true;
   }
 
   return {
+    readAll: readAll,
+    writeRetry: writeRetry,
     readConfig: readConfig,
     writeConfig: writeConfig,
     readLast: readLast,

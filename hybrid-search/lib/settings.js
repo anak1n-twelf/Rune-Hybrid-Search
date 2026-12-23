@@ -3,13 +3,17 @@
 // Settings page for Hybrid Search: status, mode, ordered search providers,
 // ordered extractors (hybrid mode only), keys and a test search.
 //
-// render never awaits: file and server reads run in a spawned task and the
-// page redraws on the `changed` signal, as in nyx-media. Key values are
-// never drawn; only their status word is.
+// render only draws: the page loads when it is opened (App.RouteChanged) and
+// redraws on the `changed` signal. Key values are never drawn; only their
+// status word is.
 
 const ui = require("@opencode/ui");
 const model = require("./model");
 const filesLib = require("./files");
+
+// Coming back to the window within this time keeps what is on screen.
+const STALE_MS = 30 * 1000;
+const RENEWAL_WATCH_MS = 60 * 60 * 1000;
 
 function create(ctx, deps) {
   const given = deps && typeof deps === "object" ? deps : {};
@@ -58,14 +62,19 @@ function create(ctx, deps) {
     cfg: model.normalizeConfig(null),
     providers: [],
     providerLabels: {},
-    providersLoaded: false,
-    serverPresent: undefined,
+    serverPresent: false,
     last: null,
+    retry: {},
+    retrying: {},
     keys: {},
+    keysReady: false,
+    // What config.json holds is known, so it is safe to replace.
+    cfgReady: false,
     loaded: false,
     loading: false,
     loadError: undefined,
     cfgError: undefined,
+    retryError: undefined,
     keyErrors: {},
     savingKeys: {},
     deletingKeys: {},
@@ -73,10 +82,15 @@ function create(ctx, deps) {
     testError: undefined,
     testResult: undefined,
   };
+  // Count the changes made here, so a slower read never undoes them.
+  let cfgRevision = 0;
+  let lastRevision = 0;
+  let retryRevision = 0;
+  let loadedAt = 0;
 
   let i18n = null;
   let i18nRead = false;
-  function t(key, args) {
+  function getI18n() {
     if (!i18nRead) {
       i18nRead = true;
       try {
@@ -85,6 +99,11 @@ function create(ctx, deps) {
         i18n = null;
       }
     }
+    return i18n;
+  }
+
+  function t(key, args) {
+    getI18n();
     if (!i18n || typeof i18n.T !== "function") {
       return key;
     }
@@ -102,12 +121,6 @@ function create(ctx, deps) {
       return;
     }
     Promise.resolve().then(fn);
-  }
-
-  function message(error) {
-    return error && typeof error.message === "string" && error.message !== ""
-      ? error.message
-      : String(error);
   }
 
   let serverCache = null;
@@ -190,123 +203,199 @@ function create(ctx, deps) {
     return t("key.notRequired");
   }
 
-  // Every change is written through immediately; the returned promise lets
-  // tests (and only tests) await the write.
-  function persist() {
-    state.cfg = model.normalizeConfig(state.cfg);
-    const files = getFiles();
-    changed.Fire();
-    if (!files || typeof files.writeConfig !== "function") {
-      state.cfgError = t("error.noFiles");
-      changed.Fire();
-      return Promise.resolve();
-    }
-    return Promise.resolve(files.writeConfig(state.cfg)).then(
-      () => {
-        state.cfgError = undefined;
-        changed.Fire();
-      },
-      () => {
-        state.cfgError = t("error.saveConfig");
-        changed.Fire();
-      },
+  // Every read and write of the plugin's files goes through here, one at a time and in the order it was asked
+  // for: two writes can never finish swapped, and a read sees the writes made before it.
+  let queue = Promise.resolve();
+  function enqueue(job) {
+    const result = queue.then(job);
+    queue = result.then(
+      () => undefined,
+      () => undefined,
     );
+    return result;
   }
 
-  async function loadState() {
+  let pendingWrite = null;
+
+  // Every change is saved at once. Changes made while a write waits its turn share it: only the last state is
+  // written. The returned promise lets tests (and only tests) await the write.
+  function persist() {
+    state.cfg = model.normalizeConfig(state.cfg);
+    cfgRevision += 1;
+    changed.Fire();
+    if (!pendingWrite) {
+      pendingWrite = enqueue(() => {
+        pendingWrite = null;
+        return getFiles().writeConfig(state.cfg);
+      }).then(
+        () => setCfgError(undefined),
+        () => setCfgError(t("error.saveConfig")),
+      );
+    }
+    return pendingWrite;
+  }
+
+  function setCfgError(text) {
+    if (state.cfgError !== text) {
+      state.cfgError = text;
+      changed.Fire();
+    }
+  }
+
+  function setRetryError(text) {
+    if (state.retryError !== text) {
+      state.retryError = text;
+      changed.Fire();
+    }
+  }
+
+  // Applies an edit, unless what is on disk is unknown: saving then would replace the user's settings.
+  function edit(change) {
+    if (!state.cfgReady) {
+      return Promise.resolve();
+    }
+    change(state.cfg);
+    return persist();
+  }
+
+  // Providers the file does not mention are listed as off, which is what the server does with them. They reach
+  // config.json with the first change the user makes, never from a load.
+  function listKnown() {
+    const lists = [
+      [state.cfg.search, knownSearchIds(), "search"],
+      [state.cfg.extract, model.EXTRACTOR_IDS, "extract"],
+    ];
+    for (const [list, ids, kind] of lists) {
+      const known = list.length;
+      model.mergeKnown(list, ids, kind);
+      for (const entry of list.slice(known)) {
+        entry.enabled = false;
+      }
+    }
+  }
+
+  function setLast(last) {
+    state.last = last;
+    lastRevision += 1;
+    watchRenewals();
+  }
+
+  // Redraws when the next pause ends while the page is open.
+  let renewalTimer = null;
+  function watchRenewals() {
+    if (renewalTimer !== null) {
+      clearTimeout(renewalTimer);
+      renewalTimer = null;
+    }
+    const now = Date.now();
+    let next = Infinity;
+    for (const entry of pausedNow(now)) {
+      next = Math.min(next, entry.until);
+    }
+    // Longer waits are picked up by the refresh on returning to the page.
+    if (next - now <= RENEWAL_WATCH_MS) {
+      renewalTimer = setTimeout(() => {
+        renewalTimer = null;
+        changed.Fire();
+        watchRenewals();
+      }, next - now + 50);
+    }
+  }
+
+  function pausedNow(now) {
+    const last = model.summarizeLast(state.last, now, state.retry);
+    return last ? last.paused : [];
+  }
+
+  async function loadFiles() {
+    const files = getFiles();
+    if (!files) {
+      state.cfgReady = false;
+      return t("error.load");
+    }
+    // Taken now and not when the read's turn comes: a change made while it waits is written after it.
+    const revision = { cfg: cfgRevision, last: lastRevision, retry: retryRevision };
+    let read = null;
+    try {
+      read = await enqueue(() => files.readAll());
+    } catch (err) {
+      if (revision.cfg === cfgRevision) {
+        state.cfgReady = false;
+      }
+      return t("error.load");
+    }
+    // A change made since then is newer than what was read.
+    if (revision.cfg === cfgRevision) {
+      state.cfgReady = read.config.value !== null;
+      if (state.cfgReady) {
+        state.cfg = read.config.value;
+      }
+    }
+    state.keys = read.keys;
+    state.keysReady = true;
+    if (revision.retry === retryRevision) {
+      state.retry = (read.retry.value && read.retry.value.providers) || {};
+    }
+    if (revision.last === lastRevision) {
+      setLast(read.last.value);
+    }
+    if (read.config.state === "invalid") {
+      return t("error.configInvalid");
+    }
+    if (read.secretsState === "invalid" || read.secretsState === "unreadable") {
+      return t("error.secretsUnusable");
+    }
+    return read.config.state === "unreadable" ? t("error.load") : undefined;
+  }
+
+  async function loadProviders() {
+    const server = getServer();
+    if (!server) {
+      state.serverPresent = false;
+      return undefined;
+    }
+    try {
+      const res = await server.RequestAsync("GET", "/api/websearch/provider");
+      if (res && res.ok === false) {
+        throw new Error("the provider list was refused");
+      }
+      const payload = res && res.json !== undefined ? res.json : res;
+      state.providerLabels = model.extractProviderLabels(payload);
+      state.providers = model.extractProviderIds(payload);
+      state.serverPresent = state.providers.indexOf("hybrid") !== -1;
+      return undefined;
+    } catch (err) {
+      state.serverPresent = false;
+      return t("error.load");
+    }
+  }
+
+  // Files and server are read at the same time and drawn together. Asked for again while running, it runs once
+  // more at the end only when `again` says that what it is reading may already be out of date.
+  let loadAgain = false;
+  async function loadState(again) {
     if (state.loading) {
+      loadAgain = loadAgain || again === true;
       return;
     }
     state.loading = true;
-    let merged = false;
-    const files = getFiles();
-    try {
-      if (files && typeof files.readConfig === "function") {
-        state.cfg = model.normalizeConfig(await files.readConfig());
-      }
-    } catch (err) {
-      state.loadError = t("error.load");
-    }
-    const server = getServer();
-    if (!server) {
-      state.providersLoaded = true;
-      state.serverPresent = false;
-    } else {
-      try {
-        const res = await server.RequestAsync("GET", "/api/websearch/provider");
-        const payload = res && res.json !== undefined ? res.json : res;
-        const rawList = Array.isArray(payload)
-          ? payload
-          : payload && Array.isArray(payload.data)
-            ? payload.data
-            : [];
-        const labels = {};
-        for (const item of rawList) {
-          if (item && typeof item === "object") {
-            const id = item.id || item.providerID || item.provider;
-            if (typeof id === "string" && typeof item.name === "string" && item.name !== "") {
-              labels[id] = item.name;
-            }
-          }
-        }
-        state.providerLabels = labels;
-        state.providers = model.extractProviderIds(payload);
-        state.providersLoaded = true;
-        state.serverPresent = state.providers.indexOf("hybrid") !== -1;
-        const beforeSearch = state.cfg.search.length;
-        const beforeExtract = state.cfg.extract.length;
-        model.mergeKnown(state.cfg.search, knownSearchIds(), "search");
-        model.mergeKnown(state.cfg.extract, model.EXTRACTOR_IDS, "extract");
-        merged = state.cfg.search.length !== beforeSearch || state.cfg.extract.length !== beforeExtract;
-      } catch (err) {
-        state.providersLoaded = true;
-        state.serverPresent = false;
-        state.loadError = t("error.load");
-      }
-    }
-    try {
-      if (files && typeof files.readLast === "function") {
-        state.last = await files.readLast();
-      }
-    } catch (err) {
-      state.last = null;
-    }
-    try {
-      if (files && typeof files.keyStatus === "function") {
-        state.keys = await files.keyStatus();
-      }
-    } catch (err) {
-      state.keys = {};
-    }
+    state.loadError = undefined;
+    changed.Fire();
+    const errors = await Promise.all([loadFiles(), loadProviders()]);
+    state.loadError = errors[0] !== undefined ? errors[0] : errors[1];
+    listKnown();
     state.loaded = true;
     state.loading = false;
-    if (merged && files && typeof files.writeConfig === "function") {
-      try {
-        await files.writeConfig(model.normalizeConfig(state.cfg));
-      } catch (err) {
-        state.cfgError = t("error.saveConfig");
-      }
-    }
+    loadedAt = Date.now();
     changed.Fire();
-  }
-
-  function wantLoad() {
-    if (!state.loaded && !state.loading) {
-      state.loading = true;
-      spawn(async () => {
-        state.loading = false;
-        await loadState();
-      });
+    if (loadAgain) {
+      loadAgain = false;
+      await loadState();
     }
   }
 
-  function refresh() {
-    if (state.loading) {
-      return;
-    }
-    state.loaded = false;
-    state.providersLoaded = false;
-    wantLoad();
+  function refresh(again) {
+    spawn(() => loadState(again));
   }
 
   let appCache = null;
@@ -327,20 +416,17 @@ function create(ctx, deps) {
     return Boolean(route && typeof route === "object" && route.kind === "settings" && route.settingsPage === "hybrid-search");
   }
 
-  // Refresh only while this settings page is the current route when the host
-  // exposes App.Route(); without it, refresh is harmless.
-  function refreshIfOnPage() {
+  // An unreadable route counts as being on the page: a load too many beats a page that never loads.
+  function onPage() {
     const app = getApp();
-    if (app && typeof app.Route === "function") {
-      try {
-        if (!isHybridSettingsRoute(app.Route())) {
-          return;
-        }
-      } catch (err) {
-        // Fall through to refresh: an unreadable route must not block it.
-      }
+    if (!app || typeof app.Route !== "function") {
+      return true;
     }
-    refresh();
+    try {
+      return isHybridSettingsRoute(app.Route());
+    } catch (err) {
+      return true;
+    }
   }
 
   function connectHostSignal(signal, handler) {
@@ -354,10 +440,9 @@ function create(ctx, deps) {
     }
   }
 
-  // Coming back to the page, the window becoming visible or the server
-  // reconnecting reloads config, providers, keys and last.json. The host
-  // disconnects these connections when this plugin half goes away.
-  try {
+  // The page loads when it is opened, and again when the server reconnects or when the window comes back after
+  // a while. The host disconnects these when this plugin half goes away.
+  function connectEvents() {
     const app = getApp();
     if (app) {
       connectHostSignal(app.RouteChanged, (route) => {
@@ -366,100 +451,133 @@ function create(ctx, deps) {
         }
       });
       connectHostSignal(app.VisibilityChanged, (visible) => {
-        if (visible === true) {
-          refreshIfOnPage();
+        if (visible === true && Date.now() - loadedAt >= STALE_MS && onPage()) {
+          refresh();
         }
       });
     }
-    const serverForEvents = getServer();
-    if (serverForEvents) {
-      connectHostSignal(serverForEvents.Connected, (connected) => {
-        if (connected === true) {
-          refreshIfOnPage();
+    const server = getServer();
+    if (server) {
+      connectHostSignal(server.Connected, (connected) => {
+        if (connected === true && onPage()) {
+          refresh(true);
         }
       });
     }
-  } catch (err) {
-    // Auto-refresh is best effort; the page still loads and refreshes manually.
+    if (onPage()) {
+      refresh();
+    }
   }
 
-  async function reloadKeys() {
+  // Runs a key change in the queue and draws its outcome. `busy` is the map that marks the key while it runs.
+  async function changeKey(name, busy, errorKey, job, done) {
+    busy[name] = true;
+    state.keyErrors[name] = undefined;
+    changed.Fire();
+    try {
+      await enqueue(job);
+      await done();
+    } catch (err) {
+      state.keyErrors[name] = t(err && err.reason === "secrets" ? "error.secretsUnusable" : errorKey);
+    }
+    busy[name] = false;
+    changed.Fire();
+  }
+
+  // A provider whose pause was caused by this key is retried at once: the old key says nothing about the new one,
+  // and a deleted key cannot be the exhausted one.
+  async function liftForKey(name) {
+    const paused = pausedNow(Date.now()).filter((entry) => model.keyForProvider(entry.id) === name);
+    if (paused.length > 0) {
+      await liftPauses(paused.map((entry) => entry.id));
+    }
+  }
+
+  // A change to the file never hides an environment variable of the same name, which wins.
+  async function setKeyStatus(name, status) {
+    if (state.keysReady) {
+      if (state.keys[name] !== "env") {
+        state.keys[name] = status;
+      }
+      return;
+    }
+    try {
+      state.keys = await enqueue(() => getFiles().keyStatus());
+      state.keysReady = true;
+    } catch (err) {
+      state.keys[name] = status;
+    }
+  }
+
+  async function saveKeyAction(name) {
+    if (state.savingKeys[name]) {
+      return;
+    }
+    const editor = keyEditors[name];
+    const value = editor.Text().trim();
     const files = getFiles();
-    if (files && typeof files.keyStatus === "function") {
-      state.keys = await files.keyStatus();
+    if (value === "" || !files) {
+      state.keyErrors[name] = t(value === "" ? "error.emptyKey" : "error.noFiles");
+      changed.Fire();
+      return;
     }
+    await changeKey(name, state.savingKeys, "error.saveKey", () => files.saveKey(name, value), async () => {
+      // Whatever was typed while it was being saved stays.
+      if (editor.Text().trim() === value) {
+        editor.SetText("");
+      }
+      await setKeyStatus(name, "file");
+      await liftForKey(name);
+    });
   }
 
-  function saveKeyAction(name) {
-    return (async () => {
-      if (state.savingKeys[name]) {
-        return;
-      }
-      const editor = keyEditors[name];
-      const value = editor && typeof editor.Text === "function" ? editor.Text().trim() : "";
-      if (value === "") {
-        state.keyErrors[name] = t("error.emptyKey");
-        changed.Fire();
-        return;
-      }
-      const files = getFiles();
-      if (!files || typeof files.saveKey !== "function") {
-        state.keyErrors[name] = t("error.noFiles");
-        changed.Fire();
-        return;
-      }
-      state.savingKeys[name] = true;
-      state.keyErrors[name] = undefined;
+  async function deleteKeyAction(name) {
+    if (state.deletingKeys[name]) {
+      return;
+    }
+    const files = getFiles();
+    if (!files) {
+      state.keyErrors[name] = t("error.noFiles");
       changed.Fire();
-      try {
-        await files.saveKey(name, value);
-        if (editor && typeof editor.SetText === "function") {
-          editor.SetText("");
-        }
-        try {
-          await reloadKeys();
-        } catch (err) {
-          state.keys[name] = "file";
-        }
-      } catch (err) {
-        state.keyErrors[name] = t("error.saveKey");
-      }
-      state.savingKeys[name] = false;
-      changed.Fire();
-    })();
+      return;
+    }
+    await changeKey(name, state.deletingKeys, "error.deleteKey", () => files.deleteKey(name), async () => {
+      keyEditors[name].SetText("");
+      await setKeyStatus(name, "none");
+      await liftForKey(name);
+    });
   }
 
-  function deleteKeyAction(name) {
-    return (async () => {
-      if (state.deletingKeys[name]) {
-        return;
-      }
-      const files = getFiles();
-      if (!files || typeof files.deleteKey !== "function") {
-        state.keyErrors[name] = t("error.noFiles");
-        changed.Fire();
-        return;
-      }
-      state.deletingKeys[name] = true;
-      state.keyErrors[name] = undefined;
-      changed.Fire();
-      try {
-        await files.deleteKey(name);
-        const editor = keyEditors[name];
-        if (editor && typeof editor.SetText === "function") {
-          editor.SetText("");
+  async function liftPauses(ids) {
+    try {
+      await enqueue(async () => {
+        // Built inside the queue: a lift still waiting keeps what an earlier lift recorded.
+        const next = Object.assign({}, state.retry);
+        const at = Date.now();
+        for (const id of ids) {
+          next[id] = at;
         }
-        try {
-          await reloadKeys();
-        } catch (err) {
-          state.keys[name] = "none";
-        }
-      } catch (err) {
-        state.keyErrors[name] = t("error.deleteKey");
-      }
-      state.deletingKeys[name] = false;
-      changed.Fire();
-    })();
+        await getFiles().writeRetry(next);
+        state.retry = next;
+        retryRevision += 1;
+      });
+      setRetryError(undefined);
+    } catch (err) {
+      setRetryError(t("error.retry"));
+    }
+    watchRenewals();
+  }
+
+  // Lifts a quota pause by hand, for providers whose plan was topped up before the date they had given.
+  async function retryAction(id) {
+    if (state.retrying[id]) {
+      return;
+    }
+    state.retrying[id] = true;
+    changed.Fire();
+    await liftPauses([id]);
+    state.retrying[id] = false;
+    changed.Fire();
   }
 
   async function runTest() {
@@ -495,7 +613,7 @@ function create(ctx, deps) {
       if (files && typeof files.readLast === "function") {
         const last = await files.readLast();
         if (last) {
-          state.last = last;
+          setLast(last);
         }
       }
     } catch (err) {
@@ -522,37 +640,45 @@ function create(ctx, deps) {
   }
 
   function setMode(value) {
-    state.cfg.mode = value === "single" || value === "fallback" ? value : "hybrid";
-    return persist();
+    return edit((cfg) => {
+      cfg.mode = value === "single" || value === "fallback" ? value : "hybrid";
+    });
   }
 
   function setSingle(value) {
-    if (model.isValidId(value)) {
-      state.cfg.single = value;
-    }
-    return persist();
+    return edit((cfg) => {
+      if (model.isValidId(value)) {
+        cfg.single = value;
+      }
+    });
+  }
+
+  function listOf(cfg, kind) {
+    return kind === "extract" ? cfg.extract : cfg.search;
   }
 
   function toggleEntry(kind, id, enabled) {
-    const list = kind === "extract" ? state.cfg.extract : state.cfg.search;
-    model.toggle(list, id, enabled === true);
-    return persist();
+    return edit((cfg) => model.toggle(listOf(cfg, kind), id, enabled === true));
   }
 
-  function moveEntry(kind, index, delta) {
-    const list = kind === "extract" ? state.cfg.extract : state.cfg.search;
-    model.move(list, index, delta);
-    return persist();
+  // By id: the row may have moved since it was drawn.
+  function moveEntry(kind, id, delta) {
+    return edit((cfg) => {
+      const list = listOf(cfg, kind);
+      model.move(list, list.findIndex((entry) => entry.id === id), delta);
+    });
   }
 
   function setEnrich(value) {
-    state.cfg.enrich = model.clampInt(Number(value), model.DEFAULTS.enrich, 0, 5);
-    return persist();
+    return edit((cfg) => {
+      cfg.enrich = model.clampInt(Number(value), model.DEFAULTS.enrich, 0, 5);
+    });
   }
 
   function setMaxContent(value) {
-    state.cfg.maxContent = model.clampInt(Number(value), model.DEFAULTS.maxContent, 500, 20000);
-    return persist();
+    return edit((cfg) => {
+      cfg.maxContent = model.clampInt(Number(value), model.DEFAULTS.maxContent, 500, 20000);
+    });
   }
 
   function refreshButton(prefix) {
@@ -588,38 +714,43 @@ function create(ctx, deps) {
       : base;
   }
 
+  // The time alone when it is today; otherwise the day too, as the app writes it.
   function formatRenewal(until) {
-    const date = new Date(until);
-    if (!Number.isFinite(date.getTime())) {
-      return "-";
+    const today = new Date(until).toDateString() === new Date().toDateString();
+    const service = getI18n();
+    if (service && typeof service.Date === "function") {
+      return service.Date(until, today ? "time" : "monthDayTime");
     }
-    try {
-      return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    } catch (err) {
-      return date.toISOString();
-    }
+    return new Date(until).toLocaleString();
   }
 
-  function pausedBadges() {
-    const last = model.summarizeLast(state.last);
-    if (!last || last.paused.length === 0) {
-      return [];
-    }
-    return last.paused.map((entry) =>
-      ui.badge({
-        key: "hs-paused-" + entry.id,
-        text: t("status.pausedUntil", {
-          provider: providerLabel(entry.id),
-          time: formatRenewal(entry.until),
+  function pausedControls() {
+    const controls = [];
+    for (const entry of pausedNow(Date.now())) {
+      const id = entry.id;
+      controls.push(
+        ui.badge({
+          key: "hs-paused-" + id,
+          text: t("status.pausedUntil", { provider: providerLabel(id), time: formatRenewal(entry.until) }),
+          variant: "warning",
         }),
-        variant: "warning",
-      }),
-    );
+        ui.button({
+          key: "hs-retry-" + id,
+          text: t("action.retry"),
+          label: t("action.retryProvider", { provider: providerLabel(id) }),
+          variant: "ghost",
+          size: "small",
+          loading: state.retrying[id] === true,
+          onPress: () => retryAction(id),
+        }),
+      );
+    }
+    return controls;
   }
 
   function statusSection() {
     const rows = [];
-    if (!state.providersLoaded) {
+    if (!state.loaded) {
       rows.push(
         ui.settingsRow(
           { id: "status", title: t("status.loading"), description: "" },
@@ -634,7 +765,7 @@ function create(ctx, deps) {
         ),
       );
     } else {
-      const controls = pausedBadges();
+      const controls = pausedControls();
       controls.push(refreshButton("hs-status"));
       rows.push(
         ui.settingsRow(
@@ -656,6 +787,13 @@ function create(ctx, deps) {
           ui.text("", { size: 12 }),
         ),
       );
+    } else if (state.retryError !== undefined) {
+      rows.push(
+        ui.settingsRow(
+          { id: "status-retry-error", title: state.retryError, description: "" },
+          ui.text("", { size: 12 }),
+        ),
+      );
     } else if (state.loadError !== undefined) {
       rows.push(
         ui.settingsRow(
@@ -674,6 +812,7 @@ function create(ctx, deps) {
         ui.select({
           key: "hs-mode-select",
           value: state.cfg.mode,
+          disabled: !state.cfgReady,
           options: [
             { value: "hybrid", label: t("mode.hybrid") },
             { value: "fallback", label: t("mode.fallback") },
@@ -694,6 +833,7 @@ function create(ctx, deps) {
           ui.select({
             key: "hs-single-select",
             value: state.cfg.single,
+            disabled: !state.cfgReady,
             options: options,
             onChange: (event) => setSingle(event && event.value),
           }),
@@ -712,12 +852,9 @@ function create(ctx, deps) {
         ui.switch({
           key: prefix + "-sw-" + id,
           checked: entry.enabled === true,
+          disabled: !state.cfgReady,
           label: String(id),
-          onChange: (event) => {
-            const checked =
-              event && typeof event.checked === "boolean" ? event.checked : entry.enabled !== true;
-            toggleEntry(kind, id, checked);
-          },
+          onChange: (event) => toggleEntry(kind, id, event.checked),
         }),
         ui.iconButton({
           key: prefix + "-up-" + id,
@@ -726,8 +863,8 @@ function create(ctx, deps) {
           size: "small",
           label: t("action.up"),
           help: t("action.up"),
-          disabled: index <= 0,
-          onPress: () => moveEntry(kind, index, -1),
+          disabled: !state.cfgReady || index <= 0,
+          onPress: () => moveEntry(kind, id, -1),
         }),
         ui.iconButton({
           key: prefix + "-down-" + id,
@@ -736,8 +873,8 @@ function create(ctx, deps) {
           size: "small",
           label: t("action.down"),
           help: t("action.down"),
-          disabled: index >= list.length - 1,
-          onPress: () => moveEntry(kind, index, 1),
+          disabled: !state.cfgReady || index >= list.length - 1,
+          onPress: () => moveEntry(kind, id, 1),
         }),
       ]),
     );
@@ -759,6 +896,7 @@ function create(ctx, deps) {
         ui.select({
           key: "hs-enrich-select",
           value: String(state.cfg.enrich),
+          disabled: !state.cfgReady,
           options: enrichOptions,
           onChange: (event) => setEnrich(event && event.value),
         }),
@@ -778,6 +916,7 @@ function create(ctx, deps) {
         ui.select({
           key: "hs-max-content-select",
           value: String(state.cfg.maxContent),
+          disabled: !state.cfgReady,
           options: maxOptions,
           onChange: (event) => setMaxContent(event && event.value),
         }),
@@ -900,9 +1039,7 @@ function create(ctx, deps) {
     return ui.settingsList({ key: "hs-test-list", title: t("test.title") }, rows);
   }
 
-  function render(_view) {
-    const _ = changed.Version();
-    wantLoad();
+  function drawPage() {
     const children = [
       ui.text(t("page.intro"), { size: 12, color: "text-weak", wrap: true }),
       statusSection(),
@@ -917,6 +1054,18 @@ function create(ctx, deps) {
     return ui.col({ key: "hybrid-search-settings", gap: 16, pb: 24 }, children);
   }
 
+  // The page draws `state` (every change to it fires `changed`), its texts and the pauses still running, whose
+  // dates depend on what day it is.
+  // Field text belongs to the editors, which redraw on their own.
+  function render(view) {
+    const service = getI18n();
+    const locale = service && typeof service.Locale === "function" ? service.Locale().id : "";
+    const paused = pausedNow(Date.now()).length;
+    const day = paused > 0 ? new Date().toDateString() : "";
+    const version = [changed.Version(), locale, view.dark, paused, day].join("|");
+    return view.Memo("hybrid-search-page", version, drawPage);
+  }
+
   const entries = [
     { id: "status", title: t("status.title") },
     { id: "mode", title: t("mode.title") },
@@ -925,6 +1074,8 @@ function create(ctx, deps) {
     { id: "keys", title: t("keys.title") },
     { id: "test", title: t("test.title") },
   ];
+
+  connectEvents();
 
   return {
     t: t,
@@ -937,7 +1088,7 @@ function create(ctx, deps) {
       runTest: runTest,
       refresh: refresh,
       loadState: loadState,
-      persist: persist,
+      retry: retryAction,
       setMode: setMode,
       setSingle: setSingle,
       toggleEntry: toggleEntry,

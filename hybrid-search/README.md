@@ -41,8 +41,8 @@ The status in the screenshot above shows eight results from Brave Search, with p
 **Extractors, in order**, **Keys** and **Test**. Every change is saved as soon as you make it. If the server component
 is not installed, the status row says so and tells you to install it and reopen the page; when it is there, the row
 shows Active and a one-line summary of the last router search, plus a warning badge for each paused provider with its
-renewal time. The page reloads its data by itself when you return to it, when the window becomes visible again or when
-the server reconnects; the Refresh button remains for a manual reload. The composer's **+** menu also has **Open
+renewal time and a **Retry now** button. The page reloads its data by itself when you return to it, when the window
+comes back after a while (30 seconds or more since the last load) or when the server reconnects; the Refresh button remains for a manual reload. The composer's **+** menu also has **Open
 Hybrid Search settings**, which jumps straight to this page.
 
 ### Search providers and extractors, in order
@@ -53,10 +53,11 @@ Each list is ordered with **move up / move down** buttons and switched on or off
 fallback and hybrid modes the search list is tried top to bottom until one provider returns at least one result, and
 each URL is offered to the extractors top to bottom until one returns page text. If a provider reports that its
 quota or credits are exhausted (HTTP 402, quota/credit error codes), the server pauses it automatically until the
-renewal time it reports (or one hour when it reports none). The paused provider keeps its enabled switch and its
+renewal time it reports (one hour when it reports none, 35 days at most). The paused provider keeps its enabled switch and its
 position in the list; lower providers serve meanwhile, and after renewal it is tried again in its original slot. The
-Status section shows each paused provider as a warning badge with the renewal hour from `last.json`. New providers
-OpenCode reports are merged into the list (disabled) the first time the page loads. The extractor section only appears in hybrid mode, with
+Status section shows each paused provider as a warning badge with its renewal time (and date, when it is not today).
+**Retry now** lifts the pause, for example after topping up your plan; so does replacing the key that ran out. New
+providers OpenCode reports appear in the list, disabled, and are saved with your first change. The extractor section only appears in hybrid mode, with
 **Pages to read** (0–5) and **Max characters** per page.
 
 ### Keys that are never shown
@@ -160,10 +161,11 @@ The two halves meet in one folder — `%USERPROFILE%\.config\opencode\hybrid-sea
 
 | File | Written by | Contents |
 | --- | --- | --- |
-| `config.json` | Settings page (atomic write via `.tmp` + rename) | `version`, `mode`, `single`, ordered `search`/`extract` `{id, enabled}` lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
+| `config.json` | Settings page (atomic write via a temporary file) | `version`, `mode`, `single`, ordered `search`/`extract` `{id, enabled}` lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
 | `secrets.json` | Settings page (value over stdin, user-only permissions) | Up to five keys: `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY`, `JINA_API_KEY`, `TINYFISH_API_KEY`, `TAVILY_API_KEY` |
 | `last.json` | Server, after each router search | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried` (plus `search.paused` when a provider was skipped), `extract` counts, `results`, `error`, and `cooldowns` (ids, `until`, reason codes) — never the query, never URLs |
-| `cooldowns.json` | Server, when a provider reports quota/credit exhaustion | Paused provider ids with `until` (renewal timestamp), a short reason code, HTTP status and `recordedAt` — no query, no URLs, no keys |
+| `cooldowns.json` | Server, when a provider reports quota/credit exhaustion | Paused provider ids with `until` (renewal timestamp), a short reason code, HTTP status, `recordedAt` and, for this plugin's own keys, a short salted hash that tells whether the key changed — no query, no URLs, no keys |
+| `retry.json` | Settings page, when you select **Retry now** or replace the key of a paused provider | Provider ids with the time their pause was lifted |
 
 ## Installation
 
@@ -285,7 +287,7 @@ under `%APPDATA%\rune-opencode\plugin-backups`), then reload as above.
 
 ## Compatibility
 
-- **Contract `1.22`** (`plugin.toml`, id `hybrid-search`, version `0.3.0`). The Rune half is a JavaScript
+- **Contract `1.22`** (`plugin.toml`, id `hybrid-search`, version `0.4.0`). The Rune half is a JavaScript
   (CommonJS) window plugin — `plugin.defineWindow`, a native settings page, no async work in render.
 - **Windows and POSIX.** The settings page writes its files through the host Process service (PowerShell on Windows,
   `sh` elsewhere); the server resolves the shared folder as `~/.config/opencode/hybrid-search/` on every platform
@@ -304,7 +306,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 
 | Path | What it is |
 | --- | --- |
-| `plugin.toml` | Manifest: id `hybrid-search`, version `0.3.0`, contract `1.22` |
+| `plugin.toml` | Manifest: id `hybrid-search`, version `0.4.0`, contract `1.22` |
 | `init.js` | Window half entry: registers the settings page |
 | `lib/model.js` | Pure model: config normalization, list moves/toggles, key-name helpers, `last.json` summary |
 | `lib/files.js` | File I/O through the host Process service (PowerShell on Windows, `sh` on POSIX); keys only ever travel on stdin |
@@ -314,7 +316,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 | `server/core.js` | Router, Brave search, the four extractors, config/secrets/`last.json` handling |
 | `server/package.json` | Server component package (`@opencode/plugin` import) |
 | `tools/install.ps1` · `tools/install.sh` | Offline installers from a checkout or zip (see Installation) |
-| `test/` | `server.test.js`, `model-sync.test.js`, `ui.test.js` — mocked network and host services |
+| `test/` | `server.test.js`, `model-sync.test.js`, `ui.test.js`, `settings.test.js` — mocked network and host services; `files.test.js`, `install.test.js` — the real scripts on throwaway folders; `icons.test.js` |
 | `docs/images/` | The screenshots in this README |
 
 There is no build step. Run the tests from the repository root:

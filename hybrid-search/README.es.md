@@ -39,8 +39,8 @@ En la captura anterior, Brave Search devolvió ocho resultados y Firecrawl extra
 **Extractores, en orden**, **Claves** y **Probar**. Todo se guarda en cuanto lo cambias. Si el componente de servidor
 no está instalado, la fila de estado lo dice e indica que lo instales y vuelvas a abrir la página; si está, muestra
 «Activo», un resumen de la última búsqueda del enrutador y una insignia de aviso por cada proveedor en pausa con su
-hora de renovación. La página recarga sus datos sola al volver a ella, cuando la ventana se hace visible o cuando el
-servidor se reconecta; el botón Actualizar sigue disponible para recargar a mano. El menú **+** del compositor
+hora de renovación y un botón **Reintentar ahora**. La página recarga sus datos sola al volver a ella, cuando la
+ventana reaparece un rato después (30 segundos o más desde la última carga) o cuando el servidor se reconecta; el botón Actualizar sigue disponible para recargar a mano. El menú **+** del compositor
 también incluye **Abrir ajustes de Hybrid Search**, que lleva directo a esta página.
 
 ![Buscadores y extractores en orden](docs/images/order.png)
@@ -49,10 +49,12 @@ Cada lista se ordena con subir/bajar y se activa o desactiva por fila. El orden 
 cadena se prueba la lista de buscadores de arriba abajo hasta que uno devuelve al menos un resultado, y cada URL se
 ofrece a los extractores de arriba abajo hasta que uno devuelve texto de la página. Si un proveedor informa que su
 saldo o sus créditos se agotaron (HTTP 402, códigos de cuota/créditos), el servidor lo pausa automáticamente hasta la
-fecha de renovación que indique (o una hora si no indica ninguna). El proveedor pausado conserva su interruptor y su
+fecha de renovación que indique (una hora si no indica ninguna; 35 días como máximo). El proveedor pausado conserva su interruptor y su
 posición en la lista; mientras tanto responden los siguientes y, al renovarse, se vuelve a probar en su lugar
-original. La sección Estado muestra cada proveedor en pausa como insignia de aviso con la hora de renovación de
-`last.json`. Los proveedores nuevos que OpenCode reporte se añaden a la lista (desactivados) la primera vez que carga la página. La sección de extractores solo aparece
+original. La sección Estado muestra cada proveedor en pausa como insignia de aviso con su hora de renovación
+(y la fecha, si no es hoy). **Reintentar ahora** quita la pausa, por ejemplo tras recargar tu plan; también la quita
+cambiar la clave agotada. Los proveedores nuevos que OpenCode reporte aparecen en la lista, desactivados, y se guardan
+con tu primer cambio. La sección de extractores solo aparece
 en modo híbrido, con «Páginas a leer» (0–5) y «Máx. caracteres» por página.
 
 ![La sección de claves](docs/images/keys.png)
@@ -153,10 +155,11 @@ Las dos mitades se encuentran en una carpeta —`%USERPROFILE%\.config\opencode\
 
 | Archivo | Lo escribe | Contenido |
 | --- | --- | --- |
-| `config.json` | La página de ajustes (escritura atómica vía `.tmp` + renombre) | `version`, `mode`, `single`, listas ordenadas `search`/`extract` de `{id, enabled}`, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
+| `config.json` | La página de ajustes (escritura atómica con un archivo temporal) | `version`, `mode`, `single`, listas ordenadas `search`/`extract` de `{id, enabled}`, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
 | `secrets.json` | La página de ajustes (valor por stdin, permisos de solo usuario) | Hasta cinco claves: `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY`, `JINA_API_KEY`, `TINYFISH_API_KEY`, `TAVILY_API_KEY` |
 | `last.json` | El servidor, tras cada búsqueda del enrutador | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried` (más `search.paused` si se saltó un proveedor), conteos `extract`, `results`, `error` y `cooldowns` (ids, `until`, códigos de motivo) — nunca la consulta ni URLs |
-| `cooldowns.json` | El servidor, cuando un proveedor informa cuota o créditos agotados | Ids de proveedores pausados con `until` (marca de renovación), un código corto de motivo, estado HTTP y `recordedAt` — sin consulta, sin URLs y sin claves |
+| `cooldowns.json` | El servidor, cuando un proveedor informa cuota o créditos agotados | Ids de proveedores pausados con `until` (marca de renovación), un código corto de motivo, estado HTTP, `recordedAt` y, para las claves propias del plugin, un hash corto con sal que indica si la clave cambió — sin consulta, sin URLs y sin claves |
+| `retry.json` | La página de ajustes, al pulsar **Reintentar ahora** o cambiar la clave de un proveedor en pausa | Ids de proveedores con el momento en que se quitó su pausa |
 
 ## Instalación
 
@@ -280,7 +283,7 @@ prompt de agente en `%APPDATA%\rune-opencode\plugin-backups`) y recarga como arr
 
 ## Compatibilidad
 
-- **Contrato `1.22`** (`plugin.toml`, id `hybrid-search`, versión `0.3.0`). La mitad de Rune es un plugin de ventana
+- **Contrato `1.22`** (`plugin.toml`, id `hybrid-search`, versión `0.4.0`). La mitad de Rune es un plugin de ventana
   en JavaScript (CommonJS): `plugin.defineWindow`, página de ajustes nativa, nada async en el render.
 - **Windows y POSIX.** La página de ajustes escribe sus archivos a través del servicio Process del host (PowerShell
   en Windows, `sh` en el resto); el servidor resuelve la carpeta compartida como
@@ -301,7 +304,7 @@ conteos. No hay telemetría. Detalle completo: [PRIVACY.md](PRIVACY.md).
 
 | Ruta | Qué es |
 | --- | --- |
-| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.3.0`, contrato `1.22` |
+| `plugin.toml` | Manifiesto: id `hybrid-search`, versión `0.4.0`, contrato `1.22` |
 | `init.js` | Entrada de la mitad de ventana: registra la página de ajustes |
 | `lib/model.js` | Modelo puro: normalización de la configuración, movimientos de listas, nombres de clave, resumen de `last.json` |
 | `lib/files.js` | E/S de archivos a través del servicio Process del host (PowerShell en Windows, `sh` en POSIX); las claves solo viajan por stdin |
@@ -311,7 +314,7 @@ conteos. No hay telemetría. Detalle completo: [PRIVACY.md](PRIVACY.md).
 | `server/core.js` | Enrutador, búsqueda Brave, los cuatro extractores y el manejo de configuración, claves y `last.json` |
 | `server/package.json` | Paquete del componente de servidor (import de `@opencode/plugin`) |
 | `tools/install.ps1` · `tools/install.sh` | Instaladores sin red desde un checkout o zip (ver Instalación) |
-| `test/` | `server.test.js`, `model-sync.test.js`, `ui.test.js`: red y servicios del host simulados |
+| `test/` | `server.test.js`, `model-sync.test.js`, `ui.test.js`, `settings.test.js`: red y servicios del host simulados; `files.test.js`, `install.test.js`: los scripts reales sobre carpetas desechables; `icons.test.js` |
 | `docs/images/` | Las capturas de este README |
 
 No hay paso de build. Ejecuta las pruebas desde la raíz del repo:

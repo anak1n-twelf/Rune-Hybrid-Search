@@ -58,16 +58,59 @@ for dir in "$target" "$server_dir"; do
 	fi
 done
 
-if [ -d "$target" ] && [ "$target" -ef "$plugin_folder" ]; then
-	echo "install.sh: run the installer from a separate checkout or extracted zip." >&2
-	exit 1
-fi
+# Compared with every symlink above them followed.
+mkdir -p "$rune_plugins_dir" "$server_dir"
+real_source=$(CDPATH= cd -P "$plugin_folder" && pwd -P)
+real_plugins=$(CDPATH= cd -P "$rune_plugins_dir" && pwd -P)
+for dir in "$real_plugins/hybrid-search" "$(CDPATH= cd -P "$server_dir" && pwd -P)"; do
+	case "$dir/" in "$real_source"/*) overlap=1 ;; *) overlap=0 ;; esac
+	case "$real_source/" in "$dir"/*) overlap=1 ;; esac
+	if [ "$overlap" = 1 ]; then
+		echo "install.sh: run the installer from a separate checkout or extracted zip." >&2
+		exit 1
+	fi
+done
+
+# Everything is copied before anything installed is touched; then it is only renames. The new and old folders wait
+# beside the plugins folder, not in it, where Rune would load them.
+work=$(mktemp -d "$(dirname "$real_plugins")/hybrid-search-install-XXXXXX")
+server_files="index.ts core.js package.json"
+installed=0
+placed=0
+placing_server=0
+finish() {
+	if [ "$installed" = 0 ]; then
+		if [ -d "$work/old" ]; then
+			rm -rf "$target"
+			mv "$work/old" "$target" || { echo "install.sh: the previous version is in $work/old" >&2; exit 1; }
+		elif [ "$placed" = 1 ]; then
+			rm -rf "$target"
+		fi
+		if [ "$placing_server" = 1 ]; then
+			for file in $server_files; do
+				if [ -f "$work/server-old/$file" ]; then cp -p "$work/server-old/$file" "$server_dir/$file"; else rm -f "$server_dir/$file"; fi
+			done
+		fi
+	fi
+	for file in $server_files; do rm -f "$server_dir/$file.new-$$"; done
+	rm -rf "$work"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/new" "$work/server-old"
+cp -R "$plugin_folder/." "$work/new/"
+for file in $server_files; do
+	if [ -f "$server_dir/$file" ]; then cp -p "$server_dir/$file" "$work/server-old/$file"; fi
+	cp "$plugin_folder/server/$file" "$server_dir/$file.new-$$"
+done
 
 # Replace, not merge, so files removed in a new version do not linger.
-rm -rf "$target"
-mkdir -p "$target" "$server_dir"
-cp -R "$plugin_folder/." "$target/"
-cp "$plugin_folder/server/index.ts" "$plugin_folder/server/core.js" "$plugin_folder/server/package.json" "$server_dir/"
+if [ -d "$target" ]; then mv "$target" "$work/old"; fi
+mv "$work/new" "$target"
+placed=1
+placing_server=1
+for file in $server_files; do mv -f "$server_dir/$file.new-$$" "$server_dir/$file"; done
+installed=1
 echo "install.sh: installed the Rune plugin at $target"
 echo "install.sh: installed the server component at $server_dir"
 

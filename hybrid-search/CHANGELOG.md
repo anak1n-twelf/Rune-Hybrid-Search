@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 - 2026-12-22
+
+- **Your settings can no longer be lost by a bad read.** If `config.json` cannot be read or is damaged, the page says
+  so and locks the settings instead of replacing them with the defaults. Opening the page never writes anything.
+- **Keys are safer.** A `secrets.json` that cannot be read is left untouched instead of losing the other keys. A save
+  that fails is now reported and the key stays in its field. On Windows the file is private before the key is written.
+- **Quick changes no longer cross.** Settings and keys are saved one at a time and in order, and a change made while
+  the page is loading is kept.
+- **Quota pauses you can lift.** They last 35 days at most, end when you replace the key that ran out, and have a
+  **Retry now** button. The badge also shows the date when it is not today, and goes away when the pause ends.
+- **Fewer false pauses.** A number in a message ("432 hz") is no longer read as a quota error, and two searches running
+  at once keep each other's pauses.
+- **Faster page.** One helper process reads everything instead of three, at the same time as the server request.
+  Nothing is read until the page is open, coming back to the window within 30 seconds reads nothing, and the page is
+  redrawn only when something in it changes.
+- An old error message no longer stays after a successful refresh.
+- Cancelled searches stop at once, each project uses its own connection, and Jina can read pages with a `#/` route.
+- The installers copy and check everything first, and restore the previous version if a step fails. They also refuse
+  to replace the folder they are installing from when it is reached through a link.
+- The server component is now numbered like the plugin, and pins the `@opencode/plugin` version it was checked with.
+
 ## 0.3.0 - 2026-12-18
 
 - **Rune contract 1.22:** `plugin.toml` now declares `contract = "1.22"`. Capabilities are unchanged
