@@ -169,96 +169,112 @@ The two halves meet in one folder — `%USERPROFILE%\.config\opencode\hybrid-sea
 
 ## Installation
 
-**Requirements**
+**Requirements:** OpenCode Rune at contract `1.22` (`plugin.toml`); OpenCode Desktop for the settings page; Node.js only
+for the tests. Tested live on Rune `0.0.0-dev-1441`.
 
-- **OpenCode Rune**, contract `1.22` (see `plugin.toml`). Tested live on Rune `0.0.0-dev-1441`.
-- Node.js is **not** required to run the plugin; it is only needed for the tests in [Development](#development).
+One package ships both halves — the Rune settings page and the OpenCode server component (the `hybrid` router and the
+`brave` provider) — so one command installs both:
 
-You need both halves: the Rune plugin (the settings page) and the server component (the `hybrid` provider). Installing
-only one gives you a page that warns about the missing half, or a provider with no page to configure it.
+```sh
+opencode plugin add github:anak1n-twelf/Rune-Hybrid-Search#main
+```
 
-### Windows
+With `#main`, OpenCode Desktop checks for updates at startup and every 24 h, installs a newer version and reloads it.
+Without `#main`, run `opencode plugin update` to update. Restart OpenCode once after the first install so it loads the
+new server component.
 
-1. Copy `hybrid-search/` into your Rune plugins folder, **or** start Rune with `--plugin-dir` pointing at the folder
-   that contains it. Use one of the two, never both.
-   - Plugins folder: `%APPDATA%\rune-opencode\plugins\hybrid-search`
-   - Or the folder you passed to `--plugin-dir`.
-2. Copy `server/index.ts`, `server/core.js` and `server/package.json` to
+On first start OpenCode Desktop asks you to confirm the plugin and its declared capabilities (`process`,
+`server-write`). After that, **Settings › Extensions › Plugins** lists Hybrid Search as On: the switch turns the
+desktop side on or off, and **Reload** loads it again after a failure.
+
+If `%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc` sets `"websearch"` to a provider other than
+`"hybrid"`, change that value to `"hybrid"` or remove the key — otherwise your explicit choice wins over the router.
+The installers below only warn about this; they never edit your config. Then open **Settings › Hybrid Search**, pick a
+mode and order, add keys only for the providers that need one, and run a test search.
+
+### Upgrading from the zip or manual install
+
+The package already includes the server component. An old manual copy, installed by `tools/install.ps1`,
+`tools/install.sh` or `dev/update.ps1`, makes OpenCode reject the second server with `Duplicate plugin ID`. Remove both
+old halves first:
+
+1. Remove the Rune half: delete `%APPDATA%\rune-opencode\plugins\hybrid-search`, or stop passing its folder to
+   `--plugin-dir`.
+2. Remove the old server copy: delete `%USERPROFILE%\.config\opencode\plugins\hybrid-search`.
+3. Run `opencode plugin add github:anak1n-twelf/Rune-Hybrid-Search#main`, then restart OpenCode once.
+
+Your settings, keys and search history live in `~/.config/opencode/hybrid-search/` (Windows:
+`%USERPROFILE%\.config\opencode\hybrid-search\`) and are not touched. Do not run `tools/install.ps1`,
+`tools/install.sh` or `dev/update.ps1` together with a package install: they are the zip/manual alternative and would
+copy a second server with the same plugin id.
+
+### Manual alternative (zip install)
+
+The offline installers copy both halves by hand from a checkout or an extracted release zip. They are for zip installs
+only.
+
+**Windows**
+
+1. Copy `hybrid-search/` into `%APPDATA%\rune-opencode\plugins\hybrid-search`, **or** start Rune with `--plugin-dir`
+   pointing at the folder that contains it. Never both.
+2. Copy `server/index.ts`, `server/core.js` and `server/package.json` into
    `%USERPROFILE%\.config\opencode\plugins\hybrid-search\` (create the folder).
-3. If `%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc` sets `"websearch"` to a provider other than
-   `"hybrid"`, change that value to `"hybrid"` or remove the key — otherwise your explicit choice wins over the
-   router. The installers below only warn about this; they never edit your config.
-4. Reload the Rune plugin (**Settings › Extensions › Plugins › Hybrid Search › Reload**) or restart Rune; because the
-   server component is new, restart OpenCode if the page still says the server component was not detected.
-5. Open **Settings › Hybrid Search**, pick a mode and order, add keys only for the providers that need one, and run a
-   test search.
-
-Or, from a checkout or an extracted zip, run the installer — it copies both halves and warns about a conflicting
-`"websearch"` key, without downloading anything or touching your keys:
+3. Run the installer instead of steps 1–2 if you like, then reload the Rune plugin (**Settings › Extensions › Plugins ›
+   Hybrid Search › Reload**) or restart Rune, restart OpenCode, and check the `"websearch"` key as above:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File hybrid-search/tools/install.ps1
 ```
 
-### macOS and Linux
-
-The installer copies the plugin into Rune's user plugins folder, `<data>/plugins` — macOS:
-`~/Library/Application Support/rune-opencode/plugins`, Linux: `${XDG_DATA_HOME:-~/.local/share}/rune-opencode/plugins`
-— or into the folder you pass as the first argument:
+**macOS and Linux**
 
 ```sh
 sh hybrid-search/tools/install.sh
 sh hybrid-search/tools/install.sh /path/to/your/rune/plugins
 ```
 
-That copies `hybrid-search/` to `<that folder>/hybrid-search/` and `server/*` to
-`~/.config/opencode/plugins/hybrid-search/`. Alternatively, start Rune with `--plugin-dir` pointing at the folder that
-contains `hybrid-search/` (never both that and a copy), and copy the three server files yourself as in step 2 above.
-Then reload/restart as in the Windows steps, and apply the same `websearch.provider` check to
-`~/.config/opencode/opencode.json` / `opencode.jsonc`.
+It copies `hybrid-search/` to `<that folder>/hybrid-search/` and `server/*` to
+`~/.config/opencode/plugins/hybrid-search/`. Or start Rune with `--plugin-dir` at the folder containing
+`hybrid-search/` (never both) and copy the three server files yourself. Then reload/restart and apply the same
+`"websearch"` check to `~/.config/opencode/opencode.json` / `opencode.jsonc`.
 
 Do not copy either half into the application directory.
 
 ## Install with an agent
 
-Copy this prompt into OpenCode (or any agent with shell access) on the Windows machine. GitHub adds a copy button to
-the block.
+Copy this prompt into OpenCode (or any agent with shell access). GitHub adds a copy button to the block.
 
 ```text
-Install the Hybrid Search plugin for OpenCode Rune on this Windows machine.
+Install the Hybrid Search plugin for OpenCode Rune on this machine.
 
-Source: https://github.com/anak1n-twelf/Rune-Hybrid-Search (latest release)
-Targets: %APPDATA%\rune-opencode\plugins\hybrid-search and %USERPROFILE%\.config\opencode\plugins\hybrid-search
+1. Run: opencode plugin add github:anak1n-twelf/Rune-Hybrid-Search#main
+2. First check for old zip or manual copies: %APPDATA%\rune-opencode\plugins\hybrid-search on Windows, and
+   ~/.config/opencode/plugins/hybrid-search. If either exists, stop and tell me: the package already includes both
+   halves, and an old copy makes OpenCode reject the second server with "Duplicate plugin ID". Do not delete anything
+   yourself.
+3. Do not touch other plugins or the rest of ~/.config/opencode, and do not edit opencode.json or opencode.jsonc. If
+   either sets "websearch" to a provider other than "hybrid", warn me to change it to "hybrid" or remove it myself.
+4. Do not touch ~/.config/opencode/hybrid-search (settings, keys, last.json). Do not write any API keys. Do not run
+   tools/install.ps1, tools/install.sh or dev/update.ps1: they are the zip alternative.
+5. Report the result and tell me to reload in Settings > Extensions > Plugins (or restart OpenCode/Rune), confirm the
+   trust prompt if OpenCode Desktop shows it, and check that Hybrid Search is On.
 
-1. Read the latest release with the GitHub API. Pick the asset named hybrid-search-*.zip and download it to a temp folder.
-2. Check that the zip contains hybrid-search/plugin.toml, hybrid-search/init.js, hybrid-search/server/index.ts,
-   hybrid-search/server/core.js and hybrid-search/server/package.json, and read the version from plugin.toml.
-3. If either target exists and is a junction or reparse point, stop and tell me: that is a development checkout and I
-   should update it with git pull instead. Do not replace it.
-4. If a target exists as a normal folder, copy it first to %APPDATA%\rune-opencode\plugin-backups\hybrid-search-<timestamp>
-   (the server-component target goes to hybrid-search-server-<timestamp> in the same folder).
-5. Replace the Rune target with the hybrid-search/ folder from the zip, and copy server/index.ts, server/core.js and
-   server/package.json into the server target (create it if needed).
-6. Do not edit opencode.json or opencode.jsonc. If either contains a "websearch" key set to a provider other than
-   "hybrid", warn me to change it to "hybrid" or remove it yourself — do not change it for me.
-7. Do not touch the shared folder %USERPROFILE%\.config\opencode\hybrid-search (config.json, secrets.json, last.json
-   live there). Do not write any API keys. Do not start or restart Rune or OpenCode.
-8. Report the installed version and tell me to reload: Settings > Extensions > Plugins > Hybrid Search > Reload
-   (or restart Rune), and restart OpenCode if the page says the server component was not detected.
-
-If anything fails, stop and show me the error. Do not delete anything outside the targets and the backup folder.
+If anything fails, stop and show me the error.
 ```
 
-The agent needs PowerShell and network access; no admin rights. It does not touch your settings, keys or search
-history.
+The agent needs network access and no admin rights. It does not touch your settings, keys or search history.
 
 ## Updating
 
-Rune updates **the app**, not its plugins. A new Hybrid Search release means replacing the `hybrid-search` folder (and
-the server component's three files) and reloading. Your settings, keys and last-search summary live in the shared
-folder outside both targets, so they survive.
+With `#main`, OpenCode Desktop checks for updates at startup and every 24 h, installs a newer version and reloads it;
+if the new version fails to load, the previous one keeps running and stays installed. Without `#main`, run
+`opencode plugin update` (`opencode plugin check` reports what is outdated first).
 
-From a checkout:
+Your settings, keys and history (`config.json`, `secrets.json`, `last.json`, `cooldowns.json`, `retry.json`) live in
+`~/.config/opencode/hybrid-search/` (Windows: `%USERPROFILE%\.config\opencode\hybrid-search\`), outside the package
+cache folder, so updates keep them.
+
+Zip or manual installs only: from a checkout run
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File dev/update.ps1 -Check
@@ -266,24 +282,31 @@ powershell -ExecutionPolicy Bypass -File dev/update.ps1
 ```
 
 It downloads the latest release, backs up both installed folders to `%APPDATA%\rune-opencode\plugin-backups`, replaces
-them, and prints the reload step. It refuses to replace a junction; update that checkout with git instead. Or run
-`hybrid-search/tools/install.ps1` again from the new checkout or zip.
+them and prints the reload step. It refuses to replace a junction; update that checkout with git instead. Running
+`hybrid-search/tools/install.ps1` again from the new checkout or zip works too. `dev/update.ps1` does not update a
+package install; do not use it together with `opencode plugin add`.
 
 ## Uninstalling and rolling back
+
+Package install: run `opencode plugin remove github:anak1n-twelf/Rune-Hybrid-Search#main` (the target shown by
+`opencode plugin list`) and restart OpenCode. If you set `"websearch"` to `"hybrid"` in
+`opencode.json`/`opencode.jsonc` for this plugin, remove that key or restore your previous provider.
+
+Zip or manual install:
 
 1. Remove the Rune half: delete `%APPDATA%\rune-opencode\plugins\hybrid-search`, or stop passing its folder to
    `--plugin-dir`.
 2. Remove the server half: delete `%USERPROFILE%\.config\opencode\plugins\hybrid-search`.
-3. If you set `"websearch"` to `"hybrid"` in `opencode.json`/`opencode.jsonc` for this plugin, remove that key or set
-   it back to your previous provider.
-4. Reload the plugin or restart Rune/OpenCode.
+3. Remove the `"websearch"` key as above.
+4. Reload or restart Rune/OpenCode.
 
-Your shared folder (`hybrid-search/` under the OpenCode config directory: `config.json`, `secrets.json`, `last.json`)
-is left untouched by design, so reinstalling later keeps your mode, order and keys. Delete it yourself only if you
-want those gone too — `secrets.json` holds your keys, so deleting it means entering them again.
+Your shared folder (`hybrid-search/` under the OpenCode config directory: `config.json`, `secrets.json`, `last.json`,
+`cooldowns.json`, `retry.json`) is left untouched by design, so reinstalling later keeps your mode, order and keys.
+Delete it yourself only if you want those gone too — `secrets.json` holds your keys, so deleting it means entering
+them again.
 
-To roll back, reinstall the previous release's zip (or copy back the backup the updater or the agent prompt saved
-under `%APPDATA%\rune-opencode\plugin-backups`), then reload as above.
+To roll back, remove the package first and install the previous release zip (or copy back the backup the updater or
+the agent prompt saved under `%APPDATA%\rune-opencode\plugin-backups`), then reload.
 
 ## Compatibility
 
