@@ -1,0 +1,33 @@
+{
+  "name": "rune-hybrid-search",
+  "version": "0.4.3",
+  "description": "Routes web search through a configurable fallback chain and enriches results with page content in OpenCode Rune.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anak1n-twelf/Rune-Hybrid-Search.git"
+  },
+  "exports": {
+    ".": "./hybrid-search/server/index.ts",
+    "./gui-experimental": "./hybrid-search/plugin.toml"
+  },
+  "files": [
+    "hybrid-search/plugin.toml",
+    "hybrid-search/init.js",
+    "hybrid-search/lib/files.js",
+    "hybrid-search/lib/model.js",
+    "hybrid-search/lib/settings.js",
+    "hybrid-search/locales/en.json",
+    "hybrid-search/locales/es.json",
+    "hybrid-search/icons/chevron-up.svg",
+    "hybrid-search/server/index.ts",
+    "hybrid-search/server/core.js",
+    "hybrid-search/server/package.json",
+    "hybrid-search/LICENSE",
+    "hybrid-search/PRIVACY.md",
+    "hybrid-search/THIRD_PARTY_NOTICES.md"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

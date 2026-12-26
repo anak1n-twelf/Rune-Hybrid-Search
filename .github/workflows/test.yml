@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Package check
+        run: node dev/check-package.mjs
       - name: Server and model tests
         run: node --test "hybrid-search/test/*.test.js"
       - name: UI tests
