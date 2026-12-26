@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4 - 2026-12-26
+
+- **The settings page loads by itself again.** Current OpenCode versions name the page `hybrid-search.hybrid-search`, the plugin did not recognise it and the page stayed on "Loading…" until you pressed Refresh.
+- **Install with one command:** `opencode plugin add github:anak1n-twelf/Rune-Hybrid-Search#main` installs the settings page and the server component, and keeps them up to date. The zip installers stop when that package is already installed, so there are never two copies.
+
 ## 0.4.3 - 2026-12-22
 
 - **UI fake checks the .NET ACL:** the fake process assertion now expects the user-only `FileSystemAccessRule` from 0.4.2 instead of `icacls`.

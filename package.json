@@ -1,6 +1,6 @@
 {
   "name": "rune-hybrid-search",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Routes web search through a configurable fallback chain and enriches results with page content in OpenCode Rune.",
   "license": "MIT",
   "repository": {

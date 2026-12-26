@@ -1,6 +1,6 @@
 id = "hybrid-search"
 name = "Hybrid Search"
-version = "0.4.3"
+version = "0.4.4"
 contract = "1.22"
 description = "Routes web search through a configurable fallback chain and enriches results with page content in OpenCode Rune."
 # Rune 1.1.1 default-denies privileged host capabilities. Process runs the
