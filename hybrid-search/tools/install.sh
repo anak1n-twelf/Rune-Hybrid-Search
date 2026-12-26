@@ -48,6 +48,100 @@ for needed in init.js server/index.ts server/core.js server/package.json; do
 	fi
 done
 
+# Active "plugins" entries in an opencode.json(c) text; JSONC comments outside strings are ignored.
+plugin_entries() {
+	awk '
+	{ text = text $0 "\n" }
+	END {
+		out = ""; in_str = 0; i = 1; n = length(text)
+		while (i <= n) {
+			c = substr(text, i, 1); d = substr(text, i + 1, 1)
+			if (in_str) {
+				out = out c
+				if (c == "\\") { out = out d; i += 2; continue }
+				if (c == "\"") in_str = 0
+				i++; continue
+			}
+			if (c == "\"") { in_str = 1; out = out c; i++; continue }
+			if (c == "/" && d == "/") { i += 2; while (i <= n && substr(text, i, 1) != "\n") i++; continue }
+			if (c == "/" && d == "*") {
+				i += 2
+				while (i <= n && !(substr(text, i, 1) == "*" && substr(text, i + 1, 1) == "/")) i++
+				i += 2; continue
+			}
+			out = out c; i++
+		}
+		text = out
+		rest = text
+		while (match(rest, /"plugins"[ \t\r\n]*:[ \t\r\n]*\[/)) {
+			start = RSTART + RLENGTH
+			arr = substr(rest, start)
+			depth = 1; in_str = 0; i = 1; m = length(arr); buf = ""
+			while (i <= m && depth > 0) {
+				c = substr(arr, i, 1)
+				if (in_str) {
+					buf = buf c
+					if (c == "\\") { buf = buf substr(arr, i + 1, 1); i += 2; continue }
+					if (c == "\"") in_str = 0
+					i++; continue
+				}
+				if (c == "\"") { in_str = 1; buf = buf c; i++; continue }
+				if (c == "[") depth++
+				if (c == "]") { depth--; if (depth == 0) break }
+				buf = buf c; i++
+			}
+			s = buf
+			while (match(s, /"([^"\\]|\\.)*"/)) {
+				ent = substr(s, RSTART + 1, RLENGTH - 2)
+				s = substr(s, RSTART + RLENGTH)
+				gsub(/\\"/, "\"", ent)
+				gsub(/\\\\/, "\\", ent)
+				gsub(/\\\//, "/", ent)
+				if (substr(ent, 1, 1) == "-") continue
+				print ent
+			}
+			rest = substr(rest, start + i)
+		}
+	}
+	' "$1"
+}
+
+matches_plugin() {
+	lc=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/#.*$//' -e 's/\.git$//')
+	case "$lc" in
+		rune-hybrid-search|rune-hybrid-search@*|*/rune-hybrid-search|*\\rune-hybrid-search|*:rune-hybrid-search) return 0 ;;
+	esac
+	return 1
+}
+
+find_package_entry() {
+	for config in "$HOME/.config/opencode/opencode.json" "$HOME/.config/opencode/opencode.jsonc"; do
+		[ -f "$config" ] || continue
+		entries=$(plugin_entries "$config")
+		[ -n "$entries" ] || continue
+		old_ifs=$IFS
+		IFS='
+'
+		for entry in $entries; do
+			IFS=$old_ifs
+			if matches_plugin "$entry"; then
+				printf '%s\n' "$config"
+				return 0
+			fi
+			IFS='
+'
+		done
+		IFS=$old_ifs
+	done
+	return 1
+}
+
+package_config=$(find_package_entry || true)
+if [ -n "$package_config" ]; then
+	echo "install.sh: Hybrid Search is installed as a package in $package_config. This zip/manual installer would add a second server copy with the same plugin id. Remove the package first with 'opencode plugin remove <target>', or keep the package install and do not run this installer." >&2
+	exit 1
+fi
+
 target="$rune_plugins_dir/hybrid-search"
 server_dir=${HYBRID_SEARCH_SERVER_DIR:-"$HOME/.config/opencode/plugins/hybrid-search"}
 

@@ -35,6 +35,83 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Get-PluginEntries {
+  # Active entries of the "plugins" array in an opencode.json(c) text. JSONC comments outside strings are ignored.
+  param([string]$Text)
+  $s = [string]$Text
+  $out = New-Object System.Text.StringBuilder
+  $i = 0; $inStr = $false
+  while ($i -lt $s.Length) {
+    $c = $s[$i]
+    $d = if ($i + 1 -lt $s.Length) { $s[$i + 1] } else { [char]0 }
+    if ($inStr) {
+      [void]$out.Append($c)
+      if ($c -eq '\' -and $i + 1 -lt $s.Length) { [void]$out.Append($d); $i += 2; continue }
+      if ($c -eq '"') { $inStr = $false }
+      $i++; continue
+    }
+    if ($c -eq '"') { $inStr = $true; [void]$out.Append($c); $i++; continue }
+    if ($c -eq '/' -and $d -eq '/') { $i += 2; while ($i -lt $s.Length -and $s[$i] -ne "`n") { $i++ }; continue }
+    if ($c -eq '/' -and $d -eq '*') {
+      $i += 2
+      while ($i + 1 -lt $s.Length -and -not ($s[$i] -eq '*' -and $s[$i + 1] -eq '/')) { $i++ }
+      $i += 2; continue
+    }
+    [void]$out.Append($c); $i++
+  }
+  $clean = $out.ToString()
+  $entries = @()
+  foreach ($hit in [regex]::Matches($clean, '"plugins"\s*:\s*\[')) {
+    $start = $hit.Index + $hit.Length
+    $depth = 1; $j = $start; $inStr = $false; $buf = New-Object System.Text.StringBuilder
+    while ($j -lt $clean.Length -and $depth -gt 0) {
+      $c = $clean[$j]
+      if ($inStr) {
+        [void]$buf.Append($c)
+        if ($c -eq '\' -and $j + 1 -lt $clean.Length) { [void]$buf.Append($clean[$j + 1]); $j += 2; continue }
+        if ($c -eq '"') { $inStr = $false }
+        $j++; continue
+      }
+      if ($c -eq '"') { $inStr = $true; [void]$buf.Append($c); $j++; continue }
+      if ($c -eq '[') { $depth++ }
+      elseif ($c -eq ']') { $depth--; if ($depth -eq 0) { break } }
+      [void]$buf.Append($c); $j++
+    }
+    foreach ($lit in [regex]::Matches($buf.ToString(), '"((?:[^"\\]|\\.)*)"')) {
+      $value = [regex]::Unescape($lit.Groups[1].Value)
+      if (-not $value.StartsWith('-')) { $entries += $value }
+    }
+  }
+  return $entries
+}
+
+function Find-HybridSearchPackage {
+  # Returns the global config path when it has an active package entry for this plugin, else $null.
+  param([string]$Dir)
+  foreach ($name in @("opencode.json", "opencode.jsonc")) {
+    $path = Join-Path $Dir $name
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    $text = Get-Content -Raw -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $text) { continue }
+    foreach ($entry in (Get-PluginEntries $text)) {
+      $e = $entry.Trim()
+      if (-not $e -or $e.StartsWith('-')) { continue }
+      $base = ($e -replace '#.*$', '').ToLowerInvariant()
+      if ($base -eq 'rune-hybrid-search' -or $base.StartsWith('rune-hybrid-search@')) { return $path }
+      if ($base.EndsWith('.git')) { $base = $base.Substring(0, $base.Length - 4) }
+      $tail = ($base -split '[/\\:]')[-1]
+      if ($tail -eq 'rune-hybrid-search') { return $path }
+    }
+  }
+  return $null
+}
+
+$opencodeDir = Join-Path $env:USERPROFILE ".config\opencode"
+$packageConfig = Find-HybridSearchPackage $opencodeDir
+if ($packageConfig) {
+  throw "Hybrid Search is installed as a package in $packageConfig. This zip/manual installer would add a second server copy with the same plugin id. Remove the package first with 'opencode plugin remove <target>', or keep the package install and do not run this installer."
+}
+
 function Resolve-PluginFolder {
   param([string]$Candidate)
   if (-not $Candidate) { return $null }

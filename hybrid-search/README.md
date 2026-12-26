@@ -194,9 +194,11 @@ mode and order, add keys only for the providers that need one, and run a test se
 
 ### Upgrading from the zip or manual install
 
-The package already includes the server component. An old manual copy, installed by `tools/install.ps1`,
-`tools/install.sh` or `dev/update.ps1`, makes OpenCode reject the second server with `Duplicate plugin ID`. Remove both
-old halves first:
+The package already includes the server component. If an old manual copy is still present, the old local copy
+wins: the server keeps running from `%USERPROFILE%\.config\opencode\plugins\hybrid-search`, the old Rune folder stays
+active, and the package entry is marked failed with `Duplicate plugin ID: hybrid-search`, so its Rune half does not
+load. **Settings › Extensions › Plugins** then shows two `hybrid-search` rows under Available to all projects, and
+the loaded plugin is the local copy (Dev, with the local path). Remove both old halves first:
 
 1. Remove the Rune half: delete `%APPDATA%\rune-opencode\plugins\hybrid-search`, or stop passing its folder to
    `--plugin-dir`.
@@ -205,13 +207,14 @@ old halves first:
 
 Your settings, keys and search history live in `~/.config/opencode/hybrid-search/` (Windows:
 `%USERPROFILE%\.config\opencode\hybrid-search\`) and are not touched. Do not run `tools/install.ps1`,
-`tools/install.sh` or `dev/update.ps1` together with a package install: they are the zip/manual alternative and would
-copy a second server with the same plugin id.
+`tools/install.sh` or `dev/update.ps1` together with a package install: they stop with a message when the global
+`opencode.json` or `opencode.jsonc` has an active package entry for this plugin; commented-out entries and other
+plugins do not block them.
 
 ### Manual alternative (zip install)
 
 The offline installers copy both halves by hand from a checkout or an extracted release zip. They are for zip installs
-only.
+only and stop when the global `opencode.json` or `opencode.jsonc` has an active package entry for this plugin.
 
 **Windows**
 
@@ -247,11 +250,12 @@ Copy this prompt into OpenCode (or any agent with shell access). GitHub adds a c
 ```text
 Install the Hybrid Search plugin for OpenCode Rune on this machine.
 
-1. Run: opencode plugin add github:anak1n-twelf/Rune-Hybrid-Search#main
-2. First check for old zip or manual copies: %APPDATA%\rune-opencode\plugins\hybrid-search on Windows, and
-   ~/.config/opencode/plugins/hybrid-search. If either exists, stop and tell me: the package already includes both
-   halves, and an old copy makes OpenCode reject the second server with "Duplicate plugin ID". Do not delete anything
-   yourself.
+1. First check for old zip or manual copies: %APPDATA%\rune-opencode\plugins\hybrid-search on Windows, and
+   ~/.config/opencode/plugins/hybrid-search. If either path exists, stop and tell me: if it is a junction or reparse
+   point, it is a development checkout (I should update it with git instead); otherwise it is an old zip/manual copy
+   that must be removed first, or OpenCode will reject the second server with "Duplicate plugin ID". Do not delete or
+   replace anything yourself.
+2. Run: opencode plugin add github:anak1n-twelf/Rune-Hybrid-Search#main
 3. Do not touch other plugins or the rest of ~/.config/opencode, and do not edit opencode.json or opencode.jsonc. If
    either sets "websearch" to a provider other than "hybrid", warn me to change it to "hybrid" or remove it myself.
 4. Do not touch ~/.config/opencode/hybrid-search (settings, keys, last.json). Do not write any API keys. Do not run

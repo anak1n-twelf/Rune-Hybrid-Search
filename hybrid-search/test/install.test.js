@@ -105,3 +105,32 @@ test("never replaces the folder it installs from, even through a link above it",
     fs.rmSync(link, { force: true, recursive: false });
   }
 });
+
+test("refuses to install next to an active package entry, ignores commented and unrelated entries", () => {
+  const configOf = (f) => path.join(f.at("home"), ".config", "opencode", "opencode.jsonc");
+  const writeConfig = (f, text) => {
+    fs.mkdirSync(path.dirname(configOf(f)), { recursive: true });
+    fs.writeFileSync(configOf(f), text);
+  };
+
+  const active = fresh();
+  writeConfig(active, '{\n  // a comment\n  "plugins": ["git+https://github.com/anak1n-twelf/Rune-Hybrid-Search.git#main"]\n}\n');
+  let run = install(active);
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr + run.stdout, /installed as a package/i);
+  assert.equal(fs.existsSync(path.join(active.plugins, "hybrid-search")), false);
+  assert.equal(fs.existsSync(active.server), false);
+
+  const commented = fresh();
+  writeConfig(commented, '{\n  // "plugins": ["github:anak1n-twelf/Rune-Hybrid-Search#main"],\n  /* "plugins": ["rune-hybrid-search"] */\n  "plugins": ["some-other-plugin"]\n}\n');
+  run = install(commented);
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(fs.existsSync(path.join(commented.plugins, "hybrid-search", "plugin.toml")));
+  assert.ok(fs.existsSync(path.join(commented.server, "index.ts")));
+
+  const none = fresh();
+  writeConfig(none, '{\n  "plugins": ["some-other-plugin"]\n}\n');
+  run = install(none);
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(fs.existsSync(path.join(none.plugins, "hybrid-search", "plugin.toml")));
+});
