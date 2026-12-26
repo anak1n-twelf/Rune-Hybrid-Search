@@ -412,8 +412,12 @@ function create(ctx, deps) {
     return appCache;
   }
 
+  // Newer hosts put the plugin id before the page id: "hybrid-search.hybrid-search".
   function isHybridSettingsRoute(route) {
-    return Boolean(route && typeof route === "object" && route.kind === "settings" && route.settingsPage === "hybrid-search");
+    if (!route || typeof route !== "object" || route.kind !== "settings") {
+      return false;
+    }
+    return route.settingsPage === "hybrid-search" || route.settingsPage === "hybrid-search.hybrid-search";
   }
 
   // An unreadable route counts as being on the page: a load too many beats a page that never loads.

@@ -323,6 +323,21 @@ test("render starts no work and rebuilds only when something it draws changed (H
   assert.equal(h.find("hs-search-sw-exa").props.checked, false);
 });
 
+test("opening the page loads it with either name the host gives its route", async () => {
+  for (const settingsPage of ["hybrid-search", "hybrid-search.hybrid-search"]) {
+    const h = setup({ route: { kind: "session" } });
+    await tick();
+    h.route = { kind: "settings", settingsPage };
+    h.app.RouteChanged.Fire(h.route);
+    await tick();
+    assert.deepEqual(h.log, ["readAll"], settingsPage);
+    assert.equal(h.state.loaded, true, settingsPage);
+  }
+  const other = setup({ route: { kind: "settings", settingsPage: "other.hybrid-search" } });
+  await tick();
+  assert.deepEqual(other.log, [], "another plugin's page is ignored");
+});
+
 test("a row's buttons act on the provider they were drawn for, wherever it is now", async () => {
   const h = setup();
   await tick();
