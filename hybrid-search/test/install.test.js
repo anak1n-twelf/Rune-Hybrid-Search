@@ -121,6 +121,12 @@ test("refuses to install next to an active package entry, ignores commented and 
   assert.equal(fs.existsSync(path.join(active.plugins, "hybrid-search")), false);
   assert.equal(fs.existsSync(active.server), false);
 
+  const singular = fresh();
+  writeConfig(singular, '{\n  "plugin": ["github:anak1n-twelf/Rune-Hybrid-Search#main"]\n}\n');
+  run = install(singular);
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr + run.stdout, /installed as a package/i);
+
   const commented = fresh();
   writeConfig(commented, '{\n  // "plugins": ["github:anak1n-twelf/Rune-Hybrid-Search#main"],\n  /* "plugins": ["rune-hybrid-search"] */\n  "plugins": ["some-other-plugin"]\n}\n');
   run = install(commented);

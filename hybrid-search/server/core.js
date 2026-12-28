@@ -12,12 +12,21 @@ const JINA_READER = "https://r.jina.ai/"
 const TAVILY_EXTRACT = "https://api.tavily.com/extract"
 const TINYFETCH_ENDPOINT = "https://api.fetch.tinyfish.ai"
 
+export const VERSION = "0.5.0"
+
 export const SEARCH_TIMEOUT_MS = 25000
 export const DEFAULT_QUOTA_COOLDOWN_MS = 60 * 60 * 1000
 // No plan renews less often than monthly: a later date is a provider error, never a reason to pause for years.
 export const MAX_COOLDOWN_MS = 35 * 24 * 60 * 60 * 1000
+const TRANSIENT_KIND = "transient"
+const TRANSIENT_RATE_LIMIT_MS = 60 * 1000
+const TRANSIENT_MIN_MS = 1000
+const TRANSIENT_MAX_MS = 60 * 60 * 1000
+const TRANSIENT_SERVER_MS = 2 * 60 * 1000
+const TRANSIENT_AUTH_MS = 15 * 60 * 1000
+const EXTRACT_PAUSE_PREFIX = "extract."
 const KEY_MARK_RE = /^(?:none|[0-9a-f]{16})$/
-// Provider ids this plugin calls itself -> the key each one uses.
+// Provider ids this plugin calls itself -> the key each one uses. Extractors use "extract." + id as pause id.
 const COOLDOWN_KEYS = {
   brave: "BRAVE_SEARCH_API_KEY",
   firecrawl: "FIRECRAWL_API_KEY",
@@ -330,6 +339,19 @@ function failureFromResponse(response, bodyText) {
   }
 }
 
+// An error may quote the query, and a query about billing must not read as a quota error.
+function withoutQuery(failure, query) {
+  // No quota phrase is this short, and removing "402" would erase the status itself.
+  if (query.length < 8) return failure
+  const forms = [query, JSON.stringify(query).slice(1, -1), encodeURIComponent(query.toWellFormed()), encodeURIComponent(query.toWellFormed()).replaceAll("%20", "+")]
+  const out = { ...failure }
+  for (const field of ["message", "bodyText"]) {
+    if (typeof out[field] !== "string") continue
+    for (const form of forms) out[field] = out[field].replaceAll(form, " ")
+  }
+  return out
+}
+
 function failureFromError(err) {
   if (!err) return {}
   if (typeof err === "string") return { message: err }
@@ -429,14 +451,14 @@ function quotaReason(text, status) {
 }
 
 // Returns { id, until, reason, status?, recordedAt } when the failure is quota/credit exhaustion.
-// Plain rate limits, timeouts, auth errors and server errors return null and are not cached.
+// Plain rate limits, timeouts, auth errors and server errors return null here: see classifyTransientPause.
 export function classifyQuotaExhaustion(id, failure, now = Date.now()) {
   if (!isRecord(failure)) return null
   const text = [failure.message, failure.bodyText, failure.code]
     .filter((part) => typeof part === "string" && part.length > 0)
     .join("\n")
   const status = Number.isFinite(failure.status) ? failure.status : inferStatus(text)
-  if (status === 401 || status === 403 || status === 400 || status === 404) return null
+  if (status === 401 || status === 403 || status === 400 || status === 404 || status === 422) return null
   if (status === 429) {
     if (!QUOTA_TEXT_RE.test(text)) return null
   } else if (!(status === 402 || status === 432 || status === 433 || status === 434 || QUOTA_TEXT_RE.test(text))) {
@@ -455,6 +477,65 @@ export function classifyQuotaExhaustion(id, failure, now = Date.now()) {
   }
 }
 
+const TRANSIENT_NO_REQUEST = new Set([
+  "BRAVE_SEARCH_API_KEY is not configured",
+  "websearch query is not available",
+  "fetch is not available",
+])
+
+function retryAfterDelay(headers, now) {
+  const raw = headerValue(headers, "retry-after")
+  if (raw === undefined || raw === null) return undefined
+  const text = String(raw).trim()
+  if (/^\d+$/.test(text)) return Number(text) * 1000
+  const ms = Date.parse(text)
+  if (!Number.isFinite(ms)) return undefined
+  return Math.max(0, ms - now)
+}
+
+// "429 RATE_LIMITED ..." and similar provider messages: only a leading HTTP status, never a number in prose.
+function leadingStatus(text) {
+  const match = /^(?:HTTP(?:\/\d(?:\.\d)?)?[\s:]+)?([45]\d{2})(?=[\s),;:]|$)/i.exec(text)
+  return match ? Number(match[1]) : undefined
+}
+
+// Returns { kind: "transient", until, reason, status?, recordedAt } for failures worth a short demotion.
+// Search providers pause on any failure that made no progress; extractors only on 429 and 401, because
+// timeouts, 403 and 5xx usually describe the page they were asked to fetch.
+export function classifyTransientPause(id, failure, now = Date.now()) {
+  if (!isRecord(failure)) return null
+  if (typeof failure.message === "string" && TRANSIENT_NO_REQUEST.has(failure.message)) return null
+  const text = [failure.message, failure.bodyText, failure.code]
+    .filter((part) => typeof part === "string" && part.length > 0)
+    .join("\n")
+  let status = Number.isFinite(failure.status) ? failure.status : inferStatus(text)
+  if (!Number.isFinite(status)) status = leadingStatus(text)
+  const extract = typeof id === "string" && id.startsWith(EXTRACT_PAUSE_PREFIX)
+  let ms
+  if (status === 429) {
+    const delay = retryAfterDelay(failure.headers, now)
+    ms = delay === undefined
+      ? TRANSIENT_RATE_LIMIT_MS
+      : Math.min(TRANSIENT_MAX_MS, Math.max(TRANSIENT_MIN_MS, delay))
+  } else if (status === 401 || status === 403) {
+    if (extract && status === 403) return null
+    ms = TRANSIENT_AUTH_MS
+  } else if (status === 400 || status === 404 || status === 422) {
+    return null
+  } else if (extract) {
+    return null
+  } else {
+    ms = TRANSIENT_SERVER_MS
+  }
+  return {
+    kind: TRANSIENT_KIND,
+    until: now + ms,
+    reason: Number.isFinite(status) ? `HTTP ${status}` : "request failed",
+    ...(Number.isFinite(status) ? { status } : {}),
+    recordedAt: now,
+  }
+}
+
 function cleanCooldownEntry(entry) {
   const until = Number(entry?.until)
   if (!isRecord(entry) || !Number.isFinite(until) || until <= 0) return null
@@ -464,8 +545,17 @@ function cleanCooldownEntry(entry) {
     ...(typeof entry.reason === "string" && entry.reason ? { reason: entry.reason.slice(0, 80) } : {}),
     ...(Number.isFinite(entry.status) ? { status: entry.status } : {}),
     ...(recordedAt !== undefined ? { recordedAt } : {}),
+    ...(entry.kind === TRANSIENT_KIND ? { kind: TRANSIENT_KIND } : {}),
     ...(typeof entry.key === "string" && KEY_MARK_RE.test(entry.key) ? { key: entry.key } : {}),
   }
+}
+
+// Before 0.5.0 a provider's pause and its extractor's pause shared one bare key. A key mark proves an extractor
+// wrote it (only extractors and brave used the plugin's own key), and jina and tinyfetch are extractors only.
+function migratedCooldownId(id, entry) {
+  if (id === "brave" || id.startsWith(EXTRACT_PAUSE_PREFIX)) return null
+  if (entry.key !== undefined || id === "jina" || id === "tinyfetch") return `${EXTRACT_PAUSE_PREFIX}${id}`
+  return null
 }
 
 export function readCooldowns() {
@@ -473,10 +563,22 @@ export function readCooldowns() {
     const raw = readJson(join(configDir(), "cooldowns.json"))
     const providers = isRecord(raw?.providers) ? raw.providers : {}
     const out = {}
+    const migrated = {}
     for (const [id, entry] of Object.entries(providers)) {
       if (!ID_RE.test(id)) continue
       const clean = cleanCooldownEntry(entry)
-      if (clean) out[id] = clean
+      if (!clean) continue
+      const target = migratedCooldownId(id, clean)
+      if (!target) {
+        out[id] = clean
+        continue
+      }
+      if (!migrated[target] || clean.until > migrated[target].until) migrated[target] = clean
+    }
+    for (const [target, entry] of Object.entries(migrated)) {
+      const existing = out[target]
+      // An entry already written under the new id wins only when it lasts longer.
+      if (!existing || entry.until > existing.until) out[target] = entry
     }
     return out
   } catch {
@@ -520,10 +622,24 @@ function readRetries() {
 
 // Ties a pause to the key that ran out without storing anything that identifies the key: a truncated hash,
 // salted per provider and pause.
+function cooldownKeyName(id) {
+  if (id.startsWith(EXTRACT_PAUSE_PREFIX)) return COOLDOWN_KEYS[id.slice(EXTRACT_PAUSE_PREFIX.length)]
+  return COOLDOWN_KEYS[id]
+}
+
 function keyMark(id, recordedAt, keyOf) {
-  const key = keyOf(COOLDOWN_KEYS[id])
+  const name = cooldownKeyName(id)
+  const key = name ? keyOf(name) : undefined
   if (!key) return "none"
   return createHash("sha256").update(`hybrid-search:${id}:${recordedAt}:${key}`).digest("hex").slice(0, 16)
+}
+
+// A 0.4.x extractor pause marked its key with the bare id; that hash still verifies for "extract."+id.
+function keyStillMatches(id, entry, keyOf) {
+  if (entry.key === undefined || cooldownKeyName(id) === undefined) return true
+  if (entry.key === keyMark(id, entry.recordedAt, keyOf)) return true
+  if (!id.startsWith(EXTRACT_PAUSE_PREFIX)) return false
+  return entry.key === keyMark(id.slice(EXTRACT_PAUSE_PREFIX.length), entry.recordedAt, keyOf)
 }
 
 // The pauses that still hold: not expired, not retried by hand and not caused by a key replaced since.
@@ -534,29 +650,59 @@ function currentCooldowns(now, keyOf) {
   const retries = readRetries()
   for (const id of ids) {
     const entry = active[id]
-    const retriedAt = Object.prototype.hasOwnProperty.call(retries, id) ? retries[id] : undefined
-    const retried = Number.isFinite(retriedAt) && retriedAt <= now + 60000 && retriedAt >= (entry.recordedAt ?? 0)
-    const rekeyed = entry.key !== undefined && COOLDOWN_KEYS[id] !== undefined
-      && entry.key !== keyMark(id, entry.recordedAt, keyOf)
+    const fresh = (at) => Number.isFinite(at) && at <= now + 60000 && at >= (entry.recordedAt ?? 0)
+    // A retry recorded under the old bare id still lifts a migrated extractor pause.
+    const legacyRetry = id.startsWith(EXTRACT_PAUSE_PREFIX) ? retries[id.slice(EXTRACT_PAUSE_PREFIX.length)] : undefined
+    const retried = fresh(retries[id]) || fresh(legacyRetry)
+    const rekeyed = !keyStillMatches(id, entry, keyOf)
     if (retried || rekeyed) delete active[id]
   }
   return active
 }
 
-// Records a quota failure and returns the pause in force, or null when it was not a quota failure.
+// Records a quota or transient failure and returns the pause in force, or null when it is not worth pausing.
 // The file is read again right before writing (synchronously), so simultaneous searches keep each other's pauses.
 // `ownKey`: the failing request was made by this plugin with its own key, not by a provider built into OpenCode.
-function recordCooldown(id, failure, now, keyOf, ownKey) {
+function recordPause(id, failure, now, keyOf, ownKey) {
   const quota = classifyQuotaExhaustion(id, failure, now)
-  if (!quota) return null
-  if (ownKey) quota.key = keyMark(id, quota.recordedAt, keyOf)
-  // Checked with the keys on disk now, not this search's snapshot: the key may have been replaced meanwhile.
+  if (quota) {
+    if (ownKey) quota.key = keyMark(id, quota.recordedAt, keyOf)
+    // Checked with the keys on disk now, not this search's snapshot: the key may have been replaced meanwhile.
+    const current = currentCooldowns(now, keyReader())
+    const existing = current[id]
+    // Keep the later renewal when parallel attempts report the same exhausted provider; quota replaces transient.
+    if (existing && existing.kind !== TRANSIENT_KIND && existing.until >= quota.until) return existing
+    current[id] = quota
+    writeCooldowns(current)
+    return quota
+  }
+  const transient = classifyTransientPause(id, failure, now)
+  if (!transient) return null
+  // Only auth errors are tied to the key: a new key lifts them, a rate limit or outage expires on its own.
+  if (ownKey && (transient.status === 401 || transient.status === 403)) {
+    transient.key = keyMark(id, transient.recordedAt, keyOf)
+  }
   const current = currentCooldowns(now, keyReader())
-  // Keep the later renewal when parallel attempts report the same exhausted provider.
-  if (current[id] && current[id].until >= quota.until) return current[id]
-  current[id] = quota
+  const existing = current[id]
+  if (existing) {
+    if (existing.kind !== TRANSIENT_KIND) return existing
+    if (existing.until >= transient.until) return existing
+  }
+  current[id] = transient
   writeCooldowns(current)
-  return quota
+  return transient
+}
+
+function clearTransientCooldown(id) {
+  try {
+    const current = readCooldowns()
+    if (current[id]?.kind !== TRANSIENT_KIND) return false
+    delete current[id]
+    writeCooldowns(current)
+    return true
+  } catch {
+    return false
+  }
 }
 
 // --- extractors: (url, signal, maxChars) -> string | undefined, never throw ---
@@ -581,6 +727,7 @@ async function firecrawlExtractDetailed(url, signal, maxChars = 4000, fetchImpl,
           if (Number.isFinite(header) && header >= 0 && header <= 3) delay = Math.max(200, header * 1000)
         } catch { /* keep default delay */ }
         await sleep(delay, signal)
+        if (signal?.aborted) return { text: undefined }
         continue
       }
       if (!responseOk(response)) {
@@ -805,15 +952,30 @@ async function callWithTimeout(factory, ms, parent) {
 async function enrichRows(rows, cfg, fetchImpl, options = {}) {
   const attemptsByUrl = rows.map(() => [])
   const limit = Math.min(cfg.enrich, rows.length)
-  const isPaused = typeof options.isPaused === "function" ? options.isPaused : () => false
-  const extractors = cfg.extract.filter((e) => e.enabled && EXTRACTOR_IMPL[e.id] && !isPaused(e.id))
-  if (limit <= 0 || extractors.length === 0) return { contents: rows.map(() => undefined), attemptsByUrl }
-  // Parallel across URLs; sequential across extractors within each URL.
+  const pauseOf = typeof options.pauseOf === "function" ? options.pauseOf : () => undefined
+  function extractorOrder() {
+    const ready = []
+    const demoted = []
+    for (const entry of cfg.extract) {
+      if (!entry.enabled || !EXTRACTOR_IMPL[entry.id]) continue
+      const pause = pauseOf(entry.id)
+      if (!pause) ready.push(entry)
+      else if (pause.kind === TRANSIENT_KIND) demoted.push(entry)
+    }
+    return ready.concat(demoted)
+  }
+  if (limit <= 0 || extractorOrder().length === 0) return { contents: rows.map(() => undefined), attemptsByUrl }
+  // Parallel across URLs; sequential across extractors within each URL. The order is re-read before every
+  // attempt, so a pause recorded by one URL applies to the others and a transient one moves its extractor last.
   const contents = await Promise.all(
     rows.map(async (row, index) => {
       if (index >= limit) return undefined
-      for (const entry of extractors) {
+      const tried = new Set()
+      for (;;) {
         if (options.signal?.aborted) return undefined
+        const entry = extractorOrder().find((candidate) => !tried.has(candidate.id))
+        if (!entry) return undefined
+        tried.add(entry.id)
         let result
         try {
           const signal = timeoutSignal(cfg.timeoutMs, options.signal)
@@ -824,12 +986,14 @@ async function enrichRows(rows, cfg, fetchImpl, options = {}) {
         const text = result?.text
         const ok = typeof text === "string" && text.trim().length > 0
         attemptsByUrl[index].push({ id: entry.id, ok })
-        if (!ok && result?.failure && typeof options.onQuotaFailure === "function") {
-          options.onQuotaFailure(entry.id, result.failure)
+        if (ok) {
+          if (typeof options.onSuccess === "function") options.onSuccess(entry.id)
+          return text.slice(0, cfg.maxContent)
         }
-        if (ok) return text.slice(0, cfg.maxContent)
+        if (result?.failure && typeof options.onFailure === "function") {
+          options.onFailure(entry.id, result.failure)
+        }
       }
-      return undefined
     }),
   )
   return { contents, attemptsByUrl }
@@ -847,8 +1011,6 @@ export function writeLast(last) {
 
 export function createRouter(options = {}) {
   const queryFn = options.query
-  const providersFn = options.providers
-  void providersFn // captured for symmetry; routing uses config ids
   const fetchImplOpt = options.fetchImpl
   const nowFn = typeof options.now === "function" ? options.now : Date.now
   const writeLastFn = typeof options.writeLast === "function" ? options.writeLast : null
@@ -866,7 +1028,8 @@ export function createRouter(options = {}) {
     const signal = context?.signal
     const keyOf = keyReader()
     const cooldowns = currentCooldowns(nowFn(), keyOf)
-    if (cooldowns.brave) {
+    // A transient pause only demotes in the chain: called directly, brave is still tried.
+    if (cooldowns.brave && cooldowns.brave.kind !== TRANSIENT_KIND) {
       throw new Error(`Brave Search is paused until ${new Date(cooldowns.brave.until).toISOString()} (quota exhausted)`)
     }
     let rows
@@ -874,9 +1037,10 @@ export function createRouter(options = {}) {
       rows = await braveSearchWith(q, timeoutSignal(SEARCH_TIMEOUT_MS, signal), cfg.maxResults, fetchImplOpt, keyOf)
     } catch (err) {
       throwIfCancelled(signal)
-      recordCooldown("brave", failureFromError(err), nowFn(), keyOf, true)
-      throw err
+      recordPause("brave", withoutQuery(failureFromError(err), q), nowFn(), keyOf, true)
+      throw new Error(safeReason(err))
     }
+    if (cooldowns.brave?.kind === TRANSIENT_KIND) clearTransientCooldown("brave")
     return rows
       .map((r) => toIntermediate(r))
       .filter(Boolean)
@@ -901,17 +1065,55 @@ export function createRouter(options = {}) {
     const cooldowns = currentCooldowns(startedAt, keyOf)
     const pausedSearch = []
 
-    function isPaused(id) {
-      return Object.prototype.hasOwnProperty.call(cooldowns, id) && cooldowns[id].until > nowFn()
+    function activePause(pauseId) {
+      const entry = Object.prototype.hasOwnProperty.call(cooldowns, pauseId) ? cooldowns[pauseId] : undefined
+      return entry && entry.until > nowFn() ? entry : undefined
+    }
+
+    function isQuotaPaused(id) {
+      const entry = activePause(id)
+      return entry !== undefined && entry.kind !== TRANSIENT_KIND
+    }
+
+    function isTransientPaused(id) {
+      const entry = activePause(id)
+      return entry !== undefined && entry.kind === TRANSIENT_KIND
     }
 
     function noteSearchPaused(id) {
-      if (!pausedSearch.some((entry) => entry.id === id)) pausedSearch.push({ id, until: cooldowns[id].until })
+      const entry = activePause(id)
+      if (!entry || pausedSearch.some((item) => item.id === id)) return
+      pausedSearch.push({
+        id,
+        until: entry.until,
+        ...(entry.kind === TRANSIENT_KIND ? { kind: TRANSIENT_KIND } : {}),
+      })
     }
 
-    function pauseProvider(id, failure, ownKey) {
-      const entry = recordCooldown(id, failure, nowFn(), keyOf, ownKey)
-      if (entry) cooldowns[id] = entry
+    function dropSearchPaused(id) {
+      const index = pausedSearch.findIndex((item) => item.id === id)
+      if (index !== -1) pausedSearch.splice(index, 1)
+    }
+
+    function pauseProvider(pauseId, failure, ownKey) {
+      const entry = recordPause(pauseId, failure, nowFn(), keyOf, ownKey)
+      if (entry) cooldowns[pauseId] = entry
+      return entry
+    }
+
+    function clearTransientPause(pauseId) {
+      if (cooldowns[pauseId]?.kind !== TRANSIENT_KIND) return
+      if (clearTransientCooldown(pauseId)) {
+        delete cooldowns[pauseId]
+        return
+      }
+      const latest = readCooldowns()[pauseId]
+      if (latest) cooldowns[pauseId] = latest
+      else delete cooldowns[pauseId]
+    }
+
+    function extractorPause(id) {
+      return activePause(`${EXTRACT_PAUSE_PREFIX}${id}`)
     }
 
     function recordExtract(id, ok) {
@@ -946,27 +1148,43 @@ export function createRouter(options = {}) {
           rows.push(row)
         }
         tried.push({ id, ok: rows.length > 0, ms: nowFn() - t0, count: rows.length })
+        clearTransientPause(id)
         return rows
       } catch (err) {
         throwIfCancelled(signal)
         tried.push({ id, ok: false, ms: nowFn() - t0, count: 0 })
         if (!errorById.has(id)) errorById.set(id, safeReason(err))
-        pauseProvider(id, failureFromError(err), id === "brave")
+        pauseProvider(id, withoutQuery(failureFromError(err), q), id === "brave")
         return null
       }
     }
 
     async function runChain() {
+      const demoted = []
       for (const entry of cfg.search) {
         if (!entry.enabled) continue
         if (entry.id === "hybrid") continue // never recurse into ourselves
-        if (isPaused(entry.id)) {
+        if (isQuotaPaused(entry.id)) {
           noteSearchPaused(entry.id)
+          continue
+        }
+        if (isTransientPaused(entry.id)) {
+          noteSearchPaused(entry.id)
+          demoted.push(entry.id)
           continue
         }
         const rows = await runProvider(entry.id)
         if (rows && rows.length > 0) {
           used = entry.id
+          return rows
+        }
+      }
+      // Transiently paused providers are only demoted: retry them in configured order when nothing else worked.
+      for (const id of demoted) {
+        dropSearchPaused(id)
+        const rows = await runProvider(id)
+        if (rows && rows.length > 0) {
+          used = id
           return rows
         }
       }
@@ -978,13 +1196,14 @@ export function createRouter(options = {}) {
         finalRows = []
       } else if (cfg.mode === "single" && cfg.single && cfg.single !== "hybrid") {
         let rows = null
-        if (isPaused(cfg.single)) {
+        if (isQuotaPaused(cfg.single)) {
           noteSearchPaused(cfg.single)
         } else {
+          // Transiently paused or not, the chosen provider is tried; a transient failure does not fall back.
           rows = await runProvider(cfg.single)
           if (rows && rows.length > 0) used = cfg.single
         }
-        if ((!rows || rows.length === 0) && isPaused(cfg.single)) {
+        if ((!rows || rows.length === 0) && isQuotaPaused(cfg.single)) {
           // The single provider is out of quota: use the rest of the priority chain until it renews.
           rows = await runChain()
         }
@@ -999,10 +1218,11 @@ export function createRouter(options = {}) {
           const limited = rows.slice(0, cfg.maxResults)
           if (cfg.mode === "hybrid") {
             const { contents, attemptsByUrl } = await enrichRows(limited, cfg, fetchImpl, {
-              isPaused,
+              pauseOf: extractorPause,
               keyOf,
               signal,
-              onQuotaFailure: (id, failure) => pauseProvider(id, failure, true),
+              onFailure: (id, failure) => pauseProvider(`${EXTRACT_PAUSE_PREFIX}${id}`, failure, true),
+              onSuccess: (id) => clearTransientPause(`${EXTRACT_PAUSE_PREFIX}${id}`),
             })
             throwIfCancelled(signal)
             for (const attempts of attemptsByUrl) {
@@ -1041,9 +1261,11 @@ export function createRouter(options = {}) {
     const cooldownList = Object.entries(activeNow).map(([id, entry]) => ({
       id,
       until: entry.until,
+      ...(entry.kind === TRANSIENT_KIND ? { kind: TRANSIENT_KIND } : {}),
       ...(entry.reason ? { reason: entry.reason } : {}),
     }))
     const last = {
+      version: VERSION,
       at: startedAt,
       mode: cfg.mode,
       query_chars: q.length,

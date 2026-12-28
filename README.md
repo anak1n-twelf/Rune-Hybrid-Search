@@ -21,9 +21,13 @@ through files in `~/.config/opencode/hybrid-search/`:
 - A **server component** that registers the `hybrid` provider — an ordered router that sets itself as the default —
   and a `brave` provider OpenCode does not ship.
 
-The router reuses the search providers built into OpenCode (Exa, Tavily, TinyFish, Parallel, Firecrawl, Claude Agent)
-through `ctx.websearch.query`, keyless modes included, and adds Brave Search (called directly) plus four extractors:
+The router reuses the search providers built into OpenCode (Exa, Tavily, TinyFish, Parallel, Firecrawl, Perplexity,
+Claude Agent) through `ctx.websearch.query`, keyless modes included, and adds Brave Search (called directly) plus four extractors:
 Firecrawl, Jina Reader (no key, 20 RPM), Tavily Extract and TinyFetch.
+
+OpenCode can already fail over between providers by itself with `websearch.provider` set to `"random"`
+([docs](https://opencode.ai/docs/websearch/)). This plugin adds a fixed order you choose, page text from the first
+results, Brave and a settings page. "Hybrid" means search plus page reading, not keyword plus vector search.
 
 - **No second runtime.** The router delegates to providers; it never calls itself.
 - **Changes apply at once.** The page writes `config.json` on every change and the server reads it on every search.
@@ -38,6 +42,7 @@ The status above shows eight results from Brave Search, with page text from Fire
 
 **Settings › Hybrid Search** is a native page, not a custom overlay: **Status**, **Mode**, **Search providers, in
 order**, **Extractors, in order**, **Keys** and **Test**. The status row warns when the server component is missing
+or ran the last search on another version,
 and, when it is present, summarises the last router search in one line — mode, provider used, result count, time and
 which extractors contributed. That summary comes from `last.json`, which holds ids, timings and counts only.
 
@@ -50,7 +55,13 @@ bottom until one provider returns at least one result, and in hybrid mode each o
 extractors top to bottom until one returns page text (if all fail, the snippet stays). If a provider reports
 exhausted credits or quota, the server pauses it until the renewal time it reports (one hour when it reports
 none, 35 days at most); the paused provider keeps its switch and position, lower providers serve meanwhile, and after renewal it is
-tried again in its original slot. **Retry now** lifts the pause, for example after topping up your plan; so does replacing the key that ran out. Providers OpenCode reports appear in the list, disabled, and are saved with your first change. The extractor section appears only in hybrid mode, with
+tried again in its original slot. **Retry now** lifts the pause, for example after topping up your plan; so does replacing the key that ran out. Providers OpenCode reports appear in the list, disabled, and are saved with your first change.
+
+A rate limit, a server error, a timeout or a rejected key only moves a provider to the end of the chain for a short
+while, so it never leaves you without trying. Searching and page reading pause separately: Firecrawl can run out of
+credits as an extractor and still search.
+
+The extractor section appears only in hybrid mode, with
 **Pages to read** (0–5) and **Max characters** per page.
 
 ### Keys that are never shown
@@ -135,6 +146,7 @@ you connected in OpenCode.
 | TinyFish (`tinyfish`) | Search, built into OpenCode | Yes — keyless mode | — (managed by OpenCode) |
 | Parallel (`parallel`) | Search, built into OpenCode | Managed by OpenCode | — (managed by OpenCode) |
 | Firecrawl (`firecrawl`) | Search, built into OpenCode | Managed by OpenCode | — (managed by OpenCode) |
+| Perplexity (`perplexity`) | Search, built into OpenCode, listed only while a key is connected there; paid per search | Managed by OpenCode | — (managed by OpenCode) |
 | Claude Agent (`claude-agent`) | Search, built into OpenCode when connected | No key — Claude Code sign-in | — |
 | Firecrawl (`firecrawl`) | Extractor: page to markdown | No | `FIRECRAWL_API_KEY` |
 | Jina Reader (`jina`) | Extractor via `r.jina.ai` | Yes — no key, 20 RPM | Optional: `JINA_API_KEY` |
@@ -325,7 +337,7 @@ their renewal timestamps and short reason codes (and, for this plugin's own keys
 - [Security](SECURITY.md) — Windows and POSIX file writes, key handling and how to report a vulnerability.
 - [Contributing](CONTRIBUTING.md) — license of contributions, locales and the test plan.
 - [Code of conduct](CODE_OF_CONDUCT.md).
-- [Changelog](hybrid-search/CHANGELOG.md) - 0.4.4 makes the settings page load by itself again; 0.4.3 fixes the UI test for the .NET ACL (0.4.2 fixed Windows installer and ACL edge cases); 0.4.0 makes settings and keys safer, lets you lift quota pauses and is faster (0.3.0 moved to contract 1.22).
+- [Changelog](hybrid-search/CHANGELOG.md) - 0.5.0 separates search and page-reading pauses, adds short pauses that never block a search and warns about an outdated server component; 0.4.4 makes the settings page load by itself again; 0.4.3 fixes the UI test for the .NET ACL (0.4.2 fixed Windows installer and ACL edge cases); 0.4.0 makes settings and keys safer, lets you lift quota pauses and is faster (0.3.0 moved to contract 1.22).
 
 ## Development
 

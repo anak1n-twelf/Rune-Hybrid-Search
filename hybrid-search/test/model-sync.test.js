@@ -4,6 +4,7 @@
 // while the server runs another.
 const test = require("node:test");
 const assert = require("node:assert");
+const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const ui = require("../lib/model.js");
@@ -30,4 +31,23 @@ test("UI and server normalize config.json identically", async () => {
     assert.deepStrictEqual(fromServer, fromUi, JSON.stringify(raw));
   }
   assert.deepStrictEqual(server.DEFAULTS, ui.DEFAULTS);
+});
+
+test("plugin.toml, server/package.json, UI model and server core agree on the version", async () => {
+  const root = path.join(__dirname, "..");
+  const toml = fs.readFileSync(path.join(root, "plugin.toml"), "utf8");
+  const tomlMatch = toml.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(tomlMatch, "plugin.toml has a version");
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "server", "package.json"), "utf8"));
+  const server = await import(pathToFileURL(path.join(root, "server", "core.js")).href);
+  const versions = {
+    "plugin.toml": tomlMatch[1],
+    "server/package.json": pkg.version,
+    "lib/model.js": ui.VERSION,
+    "server/core.js": server.VERSION,
+  };
+  for (const [where, value] of Object.entries(versions)) {
+    assert.match(String(value), /^\d+\.\d+\.\d+$/, where + " has a semver version");
+    assert.strictEqual(value, versions["plugin.toml"], where + " differs: " + JSON.stringify(versions));
+  }
 });

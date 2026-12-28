@@ -5,7 +5,6 @@
 // the server component reads them. This page never shows a key value.
 
 const plugin = require("@opencode/plugin");
-const ui = require("@opencode/ui");
 const filesLib = require("./lib/files");
 const settingsPage = require("./lib/settings");
 
@@ -22,7 +21,6 @@ module.exports = plugin.defineWindow((ctx) => {
   } catch (err) {
     files = null;
   }
-  void ui;
 
   const page = settingsPage.create(ctx, { files: files, server: server });
 

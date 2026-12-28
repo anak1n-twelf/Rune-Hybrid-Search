@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0 - 2026-12-27
+
+- **Search and extraction pauses are separate.** A search provider's pause id is its bare id (`firecrawl`); an
+  extractor's is `extract.` plus its id (`extract.firecrawl`). These ids are the keys in `cooldowns.json` and
+  `retry.json` and the `id` of `last.json` `cooldowns` entries; `last.json` `search.paused` keeps bare search
+  ids and `extract` stats keep bare extractor ids. Firecrawl (or Tavily) can now be paused as a search provider and
+  as an extractor at once, each on its own row with a **Retry now** button, so several pauses fit; an extractor row says
+  it is the page reader, e.g. **Firecrawl (page reading)** / **Firecrawl (lectura de páginas)**. **Retry now** writes
+  exactly the pause id shown. Saving or deleting one of this plugin's own keys lifts the pauses that use it — Brave
+  and every `extract.*` on that key — and not the OpenCode-managed search provider with the same name.
+- **Short pauses that never block a search.** A rate limit (for its `Retry-After`, 60 seconds when it reports none,
+  one hour at most), a server error, timeout or network failure (2 minutes), or a rejected key (15 minutes) now gets
+  a short pause marked `kind: "transient"`; it only demotes the provider to the end of the chain. Extractors pause
+  briefly only for rate limits and rejected keys. Quota pauses carry no `kind` (old files stay valid), and an
+  unknown `kind` is treated as a quota pause. The settings page shows short pauses in calmer words (e.g.
+  **Temporary failure, tried last until 14:32**), and **Retry now** works for them too.
+- **Outdated server component warning.** `last.json` now records a top-level `version` (the server component's
+  version). When `last.json` records a search whose `version` is missing or differs from the settings page's, the
+  Status section names the version that ran that search (or says it was an older version) and the page's version,
+  and says what to do: update the server component and restart OpenCode, or run a test search if it was just
+  updated. With the package install both halves update together; with a zip or manual install the server copy must
+  be updated too. There is no warning when there is no `last.json`.
+- **A query about billing is not a quota error.** When a provider's error quotes your search, its words no longer
+  pause that provider.
+- **Zip installers** also recognise a package listed under `"plugin"`, not only `"plugins"`.
+- **Perplexity provider.** The new OpenCode `perplexity` search provider (listed only while a key is connected there,
+  paid per search, managed by OpenCode) appears disabled with its proper label when the server reports it.
+- **Tests:** the UI model and the server both export `VERSION = "0.5.0"`, and a test checks that `plugin.toml`,
+  `server/package.json` and both halves' `VERSION` all match. New tests cover the pause ids and kinds, transient
+  wording, the outdated-server row, and Perplexity.
+
 ## 0.4.4 - 2026-12-26
 
 - **The settings page loads by itself again.** Current OpenCode versions name the page `hybrid-search.hybrid-search`, the plugin did not recognise it and the page stayed on "Loading…" until you pressed Refresh.

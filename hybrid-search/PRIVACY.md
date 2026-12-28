@@ -35,8 +35,8 @@ Five files in the shared folder above:
 | `config.json` | The Rune settings page | The server, on **every** search | Mode, single provider, ordered `{id, enabled}` search and extractor lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults`. No secrets. |
 | `secrets.json` | The Rune settings page | The server | Only the five keys below. |
 | `last.json` | The server, after each router search | The Rune settings page | A summary only: see below. |
-| `cooldowns.json` | The server, when a provider reports quota or credit exhaustion | The server, on every search | Paused provider ids with their `until` renewal timestamp, a short reason code, HTTP status and `recordedAt`. For a key stored by this plugin, also a short hash of it, salted per pause and cut to 16 characters, used only to notice that the key was replaced. No query, URLs or keys. |
-| `retry.json` | The Rune settings page, when you lift a pause or replace the key of a paused provider | The server, while a provider is paused | Provider ids with the time their pause was lifted. |
+| `cooldowns.json` | The server, when a provider or extractor is paused: quota or credit exhaustion, a rate limit, a server error, timeout or network failure, or a rejected key | The server, on every search | `providers` keyed by pause id — a bare search provider id such as `brave`, or `extract.` plus an extractor id such as `extract.firecrawl` — with its `until` timestamp, `kind: "transient"` for a short pause (quota entries carry no `kind`), a short reason code, HTTP status and `recordedAt`. For a key stored by this plugin, also a short hash of it, salted per pause and cut to 16 characters, used only to notice that the key was replaced. No query, URLs or keys. |
+| `retry.json` | The Rune settings page, when you lift a pause, or save or delete a key that a paused provider or extractor uses | The server, while a provider or extractor is paused | Pause ids (a bare search id, or `extract.` plus an extractor id) with the time their pause was lifted. |
 
 ### Keys (`secrets.json`)
 
@@ -46,7 +46,7 @@ Five files in the shared folder above:
   the copy in `secrets.json`; an environment variable with that name is untouched and keeps applying.
 - The settings page sends a key value to disk **only on stdin** — never in command arguments, never in the helper
   command's environment — and writes the file with user-only permissions: an ACL restricted to your user on Windows
-  (`icacls … /inheritance:r /grant:r "*<your SID>:F"`), mode `600` on POSIX. The permissions are set before the keys
+  (a .NET `FileSystemAccessRule` for the current user, inheritance disabled), mode `600` on POSIX. The permissions are set before the keys
   are written, and a `secrets.json` that cannot be read is left untouched.
 - The page **never shows a key value**. It asks only "does this key exist, and where (environment or file)?" and draws
   that status word. Key fields are masked (`secure: true`).
@@ -57,12 +57,15 @@ Five files in the shared folder above:
 
 `last.json` never contains the query and never contains URLs. It holds only:
 
+- `version` (the server component's version),
 - `at` (timestamp), `mode`, `query_chars` (the **length** of the query, not the query), `ms`,
-- `search.used` and `search.tried` (provider ids with `ok`, `ms` and `count`), plus `search.paused` (ids skipped
-  because their quota is exhausted, with the `until` timestamp),
-- `extract` (extractor ids with `ok`/`fail` counts),
+- `search.used` and `search.tried` (provider ids with `ok`, `ms` and `count`), plus `search.paused` (search
+  provider ids skipped because they are paused, with the `until` timestamp and `kind: "transient"` for a short
+  pause),
+- `extract` (bare extractor ids with `ok`/`fail` counts),
 - `results` (how many results were returned) and `error`,
-- `cooldowns` when a provider is paused: its id, `until` timestamp and a short reason code.
+- `cooldowns` when a provider or extractor is paused: its pause id (bare search id, or `extract.` plus extractor
+  id), `until` timestamp, `kind: "transient"` for a short pause and a short reason code.
 
 The router records provider IDs and fixed error categories. It discards raw provider error messages; quota failures
 only store a short code such as `insufficient_credits` or an HTTP status in `cooldowns.json`.

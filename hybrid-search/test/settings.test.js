@@ -71,9 +71,10 @@ function setup(options = {}) {
     saveKey: (name) => op("saveKey", () => h.keyError || void (disk.keys[name] = "file")),
     deleteKey: (name) => op("deleteKey", () => h.keyError || void (disk.keys[name] = "none")),
   };
+  const providers = options.providers || [{ id: "hybrid" }, { id: "brave" }, { id: "exa" }, { id: "parallel" }];
   h.server = {
     Connected: hostSignal(),
-    RequestAsync: async () => ({ ok: true, json: { data: [{ id: "hybrid" }, { id: "brave" }, { id: "exa" }, { id: "parallel" }] } }),
+    RequestAsync: async () => ({ ok: true, json: { data: providers } }),
   };
   const app = { Route: () => h.route || { kind: "settings", settingsPage: "hybrid-search" }, RouteChanged: hostSignal(), VisibilityChanged: hostSignal() };
   h.app = app;
@@ -282,7 +283,7 @@ test("two pauses lifted at once keep both (H4, H5)", async () => {
   assert.deepEqual(Object.keys(h.state.retry).sort(), ["brave", "tavily"]);
 });
 
-test("deleting the key of a paused provider lifts its pause too (H5)", async () => {
+test("deleting the key of a paused extractor lifts its pause too (H5)", async () => {
   const until = Date.now() + 20 * DAY;
   const last = {
     at: Date.now() - 1000,
@@ -290,14 +291,15 @@ test("deleting the key of a paused provider lifts its pause too (H5)", async () 
     ms: 1,
     search: { used: "exa" },
     results: 1,
-    cooldowns: [{ id: "firecrawl", until }],
+    cooldowns: [{ id: "extract.firecrawl", until }],
   };
   const h = setup({ last, keys: { FIRECRAWL_API_KEY: "file" } });
   await tick();
-  assert.ok(h.find("hs-paused-firecrawl"));
+  assert.ok(h.find("hs-paused-extract.firecrawl"));
+  assert.equal(h.state.keys.FIRECRAWL_API_KEY, "file");
   await h.actions.deleteKey("FIRECRAWL_API_KEY");
-  assert.deepEqual(Object.keys(h.retries[0]), ["firecrawl"]);
-  assert.equal(h.find("hs-paused-firecrawl"), undefined);
+  assert.deepEqual(Object.keys(h.retries[0]), ["extract.firecrawl"]);
+  assert.equal(h.find("hs-paused-extract.firecrawl"), undefined);
   assert.equal(h.state.keys.FIRECRAWL_API_KEY, "none");
 });
 
@@ -346,3 +348,143 @@ test("a row's buttons act on the provider they were drawn for, wherever it is no
   await up();
   assert.deepEqual(h.state.cfg.search.slice(0, 3).map((entry) => entry.id), ["exa", "brave", "tavily"]);
 });
+
+test("search and extractor pauses with the same name stay apart", async () => {
+  const until = Date.now() + 20 * DAY;
+  const last = {
+    at: Date.now() - 1000,
+    mode: "hybrid",
+    ms: 1,
+    search: { used: "exa", paused: [{ id: "firecrawl", until }] },
+    results: 1,
+    cooldowns: [
+      { id: "firecrawl", until },
+      { id: "extract.firecrawl", until },
+      { id: "extract.jina", until: until + 1000 },
+    ],
+  };
+  const h = setup({ last, keys: { FIRECRAWL_API_KEY: "file", JINA_API_KEY: "file" } });
+  await tick();
+  const searchBadge = h.find("hs-paused-firecrawl");
+  const extractBadge = h.find("hs-paused-extract.firecrawl");
+  const jinaBadge = h.find("hs-paused-extract.jina");
+  assert.ok(searchBadge && extractBadge && jinaBadge, "both keyed by their own pause id");
+  assert.ok(searchBadge.props.text.includes("Paused until"), searchBadge.props.text);
+  assert.ok(!h.find("hs-retry-firecrawl").props.label.includes("page reading"));
+  assert.ok(h.find("hs-retry-extract.firecrawl").props.label.includes("Firecrawl (page reading)"));
+  assert.ok(h.find("hs-retry-extract.jina").props.label.includes("Jina (page reading)"));
+  assert.notEqual(searchBadge.props.key, extractBadge.props.key);
+
+  await h.find("hs-retry-extract.firecrawl").props.onPress();
+  assert.deepEqual(Object.keys(h.retries[0]), ["extract.firecrawl"], "Retry writes exactly the id shown");
+  assert.equal(h.find("hs-paused-extract.firecrawl"), undefined);
+  assert.ok(h.find("hs-paused-firecrawl"), "the search provider with the same name is untouched");
+  assert.ok(h.find("hs-retry-extract.jina"));
+
+  // Saving the plugin key lifts its extractor pause, never the OpenCode-managed search provider.
+  const saved = setup({ last, keys: { FIRECRAWL_API_KEY: "file" } });
+  await tick();
+  saved.page._editors.keys.FIRECRAWL_API_KEY.SetText("made-up");
+  await saved.actions.saveKey("FIRECRAWL_API_KEY");
+  assert.deepEqual(Object.keys(saved.retries[0]), ["extract.firecrawl"]);
+  assert.equal(saved.find("hs-paused-extract.firecrawl"), undefined);
+  assert.ok(saved.find("hs-paused-firecrawl"), "search firecrawl keeps its pause");
+  assert.ok(saved.find("hs-paused-extract.jina"), "other extractors keep theirs");
+});
+
+test("transient pauses read calmly, stay retryable, and unknown kinds count as quota", async () => {
+  const now = Date.now();
+  const until = now + 3 * DAY;
+  const last = {
+    at: now - 1000,
+    mode: "hybrid",
+    ms: 1,
+    search: { used: "exa" },
+    results: 1,
+    cooldowns: [
+      { id: "brave", until, kind: "transient" },
+      { id: "extract.jina", until, kind: "transient" },
+      { id: "tavily", until: now + 20 * DAY, reason: "quota" },
+      { id: "exa", until: now + 20 * DAY, kind: "surprise" },
+    ],
+  };
+  const h = setup({ last });
+  await tick();
+  const brave = h.find("hs-paused-brave");
+  assert.equal(brave.props.text, "en:Temporary failure, tried last until monthDayTime:" + until);
+  assert.equal(brave.props.variant, undefined, "no unverified badge variant");
+  const jina = h.find("hs-paused-extract.jina");
+  assert.equal(
+    jina.props.text,
+    "en:Temporary failure, tried last until monthDayTime:" + until,
+  );
+  const tavily = h.find("hs-paused-tavily");
+  assert.ok(tavily.props.text.includes("Paused until"), tavily.props.text);
+  assert.equal(tavily.props.variant, "warning");
+  const exa = h.find("hs-paused-exa");
+  assert.ok(exa.props.text.includes("Paused until"), "unknown kind is a quota pause");
+  assert.equal(exa.props.variant, "warning");
+
+  await h.find("hs-retry-brave").props.onPress();
+  assert.deepEqual(Object.keys(h.retries[0]), ["brave"]);
+  assert.equal(h.find("hs-paused-brave"), undefined);
+  assert.ok(h.find("hs-paused-extract.jina"));
+});
+
+test("an outdated server component is named only when the last search came from one", async () => {
+  const base = { at: Date.now() - 1000, mode: "hybrid", ms: 1, search: { used: "exa" }, results: 1 };
+
+  const none = setup();
+  await tick();
+  assert.equal(none.find("status-server-version"), undefined, "no last.json, no warning");
+
+  const current = setup({ last: Object.assign({}, base, { version: "0.5.0" }) });
+  await tick();
+  assert.equal(current.find("status-server-version"), undefined);
+
+  const missing = setup({ last: base });
+  await tick();
+  const missingRow = missing.find("status-server-version");
+  assert.ok(missingRow);
+  assert.equal(missingRow.props.title, "en:" + locale["status.serverOutdatedTitle"]);
+  assert.ok(missingRow.props.description.includes("older version"), missingRow.props.description);
+  assert.ok(missingRow.props.description.includes("0.5.0"), missingRow.props.description);
+  assert.ok(missingRow.props.description.includes("restart OpenCode"), missingRow.props.description);
+  assert.ok(missingRow.props.description.includes("zip or manual"), missingRow.props.description);
+
+  const old = setup({ last: Object.assign({}, base, { version: "0.4.3" }) });
+  await tick();
+  const oldRow = old.find("status-server-version");
+  assert.ok(oldRow.props.description.includes("0.4.3"), oldRow.props.description);
+  assert.ok(oldRow.props.description.includes("0.5.0"), oldRow.props.description);
+
+  const noSearch = setup({ last: { cooldowns: [{ id: "brave", until: Date.now() + DAY }] } });
+  await tick();
+  assert.equal(noSearch.find("status-server-version"), undefined, "no search in last.json, no warning");
+
+  const serverDown = setup({ last: Object.assign({}, base, { version: "0.4.3" }) });
+  serverDown.server.RequestAsync = async () => ({ ok: false, status: 503 });
+  await tick();
+  assert.ok(serverDown.find("status-missing"));
+  assert.ok(serverDown.find("status-server-version"), "shown even when the server is not detected");
+
+  // A test search answered by the updated server clears the warning.
+  old.page._editors.query.SetText("probe");
+  old.disk.last = { state: "ok", value: Object.assign({}, base, { version: "0.5.0" }) };
+  await old.actions.runTest();
+  assert.equal(old.find("status-server-version"), undefined);
+});
+
+test("Perplexity is listed disabled and labelled as managed by OpenCode", async () => {
+  const h = setup({
+    providers: [{ id: "hybrid" }, { id: "brave" }, { id: "exa" }, { id: "perplexity" }],
+  });
+  await tick();
+  const sw = h.find("hs-search-sw-perplexity");
+  assert.ok(sw, "perplexity row merged from the server list");
+  assert.equal(sw.props.checked, false);
+  const row = h.find("hs-search-perplexity");
+  assert.equal(row.props.title, "en:" + locale["provider.perplexity"]);
+  assert.equal(row.props.description, "en:" + locale["key.managedSearch"]);
+});
+

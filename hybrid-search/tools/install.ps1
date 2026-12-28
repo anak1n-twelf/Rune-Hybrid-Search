@@ -61,7 +61,7 @@ function Get-PluginEntries {
   }
   $clean = $out.ToString()
   $entries = @()
-  foreach ($hit in [regex]::Matches($clean, '"plugins"\s*:\s*\[')) {
+  foreach ($hit in [regex]::Matches($clean, '"plugins?"\s*:\s*\[')) {
     $start = $hit.Index + $hit.Length
     $depth = 1; $j = $start; $inStr = $false; $buf = New-Object System.Text.StringBuilder
     while ($j -lt $clean.Length -and $depth -gt 0) {

@@ -73,7 +73,7 @@ plugin_entries() {
 		}
 		text = out
 		rest = text
-		while (match(rest, /"plugins"[ \t\r\n]*:[ \t\r\n]*\[/)) {
+		while (match(rest, /"plugins?"[ \t\r\n]*:[ \t\r\n]*\[/)) {
 			start = RSTART + RLENGTH
 			arr = substr(rest, start)
 			depth = 1; in_str = 0; i = 1; m = length(arr); buf = ""

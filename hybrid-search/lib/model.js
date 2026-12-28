@@ -13,6 +13,11 @@ const KEYS = [
 
 const EXTRACTOR_IDS = ["firecrawl", "jina", "tavily", "tinyfetch"];
 
+// Pause id of an extractor in cooldowns.json, retry.json and last.json cooldowns.
+const EXTRACT_PREFIX = "extract.";
+
+const VERSION = "0.5.0";
+
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 function cloneList(list) {
@@ -196,14 +201,14 @@ function mergeKnown(list, ids, kind) {
   return target;
 }
 
-// Provider id -> the one secrets.json / env key that belongs to it.
+// Pause id -> the one secrets.json / env key that belongs to it. Only the Brave search is this plugin's own
+// among search providers; every extractor is. Bare search ids (firecrawl, tavily, ...) are managed by OpenCode.
 const KEY_BY_PROVIDER = {
   brave: "BRAVE_SEARCH_API_KEY",
-  firecrawl: "FIRECRAWL_API_KEY",
-  jina: "JINA_API_KEY",
-  tinyfish: "TINYFISH_API_KEY",
-  tinyfetch: "TINYFISH_API_KEY",
-  tavily: "TAVILY_API_KEY",
+  "extract.firecrawl": "FIRECRAWL_API_KEY",
+  "extract.jina": "JINA_API_KEY",
+  "extract.tinyfetch": "TINYFISH_API_KEY",
+  "extract.tavily": "TAVILY_API_KEY",
 };
 
 const PROVIDER_BY_KEY = {
@@ -287,11 +292,13 @@ function summarizePaused(last, now, retry) {
     if (!id || !Number.isFinite(until) || until <= 0) {
       return;
     }
+    // Missing or unknown kinds are quota pauses, as they were before kinds existed.
+    const kind = entry.kind === "transient" ? "transient" : "quota";
     if (!Object.prototype.hasOwnProperty.call(byId, id)) {
       order.push(id);
-      byId[id] = until;
-    } else if (until > byId[id]) {
-      byId[id] = until;
+      byId[id] = { until: until, kind: kind };
+    } else if (until > byId[id].until) {
+      byId[id] = { until: until, kind: kind };
     }
   }
   if (search && Array.isArray(search.paused)) {
@@ -306,8 +313,29 @@ function summarizePaused(last, now, retry) {
   }
   const searchedAt = typeof last.at === "number" ? last.at : 0;
   return order
-    .filter((id) => typeof now !== "number" || (byId[id] > now && !(retry && retry[id] > searchedAt)))
-    .map((id) => ({ id: id, until: byId[id] }));
+    .filter((id) => typeof now !== "number" || (byId[id].until > now && !(retry && retry[id] > searchedAt)))
+    .map((id) => {
+      const entry = byId[id];
+      // Quota entries keep their old shape (no kind); transient ones say so.
+      return entry.kind === "transient"
+        ? { id: id, until: entry.until, kind: "transient" }
+        : { id: id, until: entry.until };
+    });
+}
+
+// The server component that ran the last search, when last.json exists, holds a search, and its "version" is
+// missing or differs from this page's. Returns null when there is nothing to warn about, else { ran } where ran
+// is that version and "" means it recorded none.
+function serverVersionWarning(last) {
+  if (!last || typeof last !== "object" || Array.isArray(last)) {
+    return null;
+  }
+  const search = last.search && typeof last.search === "object" && !Array.isArray(last.search) ? last.search : null;
+  if (!search) {
+    return null;
+  }
+  const ran = typeof last.version === "string" ? last.version : "";
+  return ran === VERSION ? null : { ran: ran };
 }
 
 // Fields of last.json the page shows (ids, counts, timings; never a query or URL).
@@ -404,6 +432,8 @@ function extractProviderIds(payload) {
 }
 
 module.exports = {
+  VERSION: VERSION,
+  EXTRACT_PREFIX: EXTRACT_PREFIX,
   KEYS: KEYS,
   EXTRACTOR_IDS: EXTRACTOR_IDS,
   DEFAULTS: DEFAULTS,
@@ -422,6 +452,7 @@ module.exports = {
   isConfigured: isConfigured,
   keyRequirement: keyRequirement,
   summarizeLast: summarizeLast,
+  serverVersionWarning: serverVersionWarning,
   resultList: resultList,
   firstTitle: firstTitle,
   extractProviderIds: extractProviderIds,

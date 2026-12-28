@@ -64,6 +64,9 @@ function create(ctx, deps) {
     providerLabels: {},
     serverPresent: false,
     last: null,
+    // Version the last search ran on when it differs from this page ("" when unrecorded); null when there is
+    // nothing to warn about. Kept beside last so render only reads it.
+    serverRan: null,
     retry: {},
     retrying: {},
     keys: {},
@@ -167,6 +170,14 @@ function create(ctx, deps) {
     return text && text !== key ? text : String(id);
   }
 
+  // Pause ids name the extractor with its prefix: "extract.firecrawl".
+  function pauseLabel(id) {
+    if (id.indexOf(model.EXTRACT_PREFIX) === 0) {
+      return t("status.extractorLabel", { provider: providerLabel(id.slice(model.EXTRACT_PREFIX.length)) });
+    }
+    return providerLabel(id);
+  }
+
   function knownSearchIds() {
     const ids = [];
     const seen = {};
@@ -188,7 +199,7 @@ function create(ctx, deps) {
     if (kind === "search" && id !== "brave") {
       return id === "claude-agent" ? t("key.claudeLogin") : t("key.managedSearch");
     }
-    const name = model.keyForProvider(id);
+    const name = model.keyForProvider(kind === "extract" ? model.EXTRACT_PREFIX + id : id);
     const status = name ? model.keyStatusFromMap(state.keys, name) : "none";
     if (name && model.isConfigured(status)) {
       return t("key.configured");
@@ -276,6 +287,8 @@ function create(ctx, deps) {
 
   function setLast(last) {
     state.last = last;
+    const outdated = model.serverVersionWarning(last);
+    state.serverRan = outdated ? outdated.ran : null;
     lastRevision += 1;
     watchRenewals();
   }
@@ -728,28 +741,32 @@ function create(ctx, deps) {
     return new Date(until).toLocaleString();
   }
 
-  function pausedControls() {
-    const controls = [];
-    for (const entry of pausedNow(Date.now())) {
+  // One row per pause: several badges beside the summary do not fit in a settings row.
+  function pausedRows() {
+    return pausedNow(Date.now()).map((entry) => {
       const id = entry.id;
-      controls.push(
-        ui.badge({
-          key: "hs-paused-" + id,
-          text: t("status.pausedUntil", { provider: providerLabel(id), time: formatRenewal(entry.until) }),
-          variant: "warning",
-        }),
-        ui.button({
-          key: "hs-retry-" + id,
-          text: t("action.retry"),
-          label: t("action.retryProvider", { provider: providerLabel(id) }),
-          variant: "ghost",
-          size: "small",
-          loading: state.retrying[id] === true,
-          onPress: () => retryAction(id),
-        }),
+      const provider = pauseLabel(id);
+      const time = formatRenewal(entry.until);
+      const badge =
+        entry.kind === "transient"
+          ? { key: "hs-paused-" + id, text: t("status.pausedTransient", { time: time }) }
+          : { key: "hs-paused-" + id, text: t("status.pausedUntil", { time: time }), variant: "warning" };
+      return ui.settingsRow(
+        { id: "status-paused-" + id, title: provider, description: "" },
+        ui.row({ key: "hs-paused-controls-" + id, gap: 6, align: "center" }, [
+          ui.badge(badge),
+          ui.button({
+            key: "hs-retry-" + id,
+            text: t("action.retry"),
+            label: t("action.retryProvider", { provider: provider }),
+            variant: "ghost",
+            size: "small",
+            loading: state.retrying[id] === true,
+            onPress: () => retryAction(id),
+          }),
+        ]),
       );
-    }
-    return controls;
+    });
   }
 
   function statusSection() {
@@ -769,8 +786,6 @@ function create(ctx, deps) {
         ),
       );
     } else {
-      const controls = pausedControls();
-      controls.push(refreshButton("hs-status"));
       rows.push(
         ui.settingsRow(
           {
@@ -778,9 +793,26 @@ function create(ctx, deps) {
             title: t("status.active"),
             description: lastDescription(),
           },
-          controls.length === 1
-            ? controls[0]
-            : ui.row({ key: "hs-status-controls", gap: 6, align: "center", wrap: true }, controls),
+          refreshButton("hs-status"),
+        ),
+      );
+      for (const row of pausedRows()) {
+        rows.push(row);
+      }
+    }
+    if (state.serverRan !== null) {
+      const detail =
+        state.serverRan === ""
+          ? t("status.serverOlder", { page: model.VERSION })
+          : t("status.serverOutdated", { ran: state.serverRan, page: model.VERSION });
+      rows.push(
+        ui.settingsRow(
+          {
+            id: "status-server-version",
+            title: t("status.serverOutdatedTitle"),
+            description: detail + " " + t("status.serverOutdatedHelp"),
+          },
+          ui.text("", { size: 12 }),
         ),
       );
     }

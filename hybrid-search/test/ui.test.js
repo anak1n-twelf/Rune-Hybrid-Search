@@ -447,6 +447,13 @@ async function main() {
       { id: "claude-agent", enabled: false },
     ]);
 
+    // Perplexity is a newer OpenCode provider: listed, off, like any unknown id.
+    const withPerplexity = model.mergeKnown([], ["brave", "perplexity"], "search");
+    assert.deepStrictEqual(withPerplexity, [
+      { id: "brave", enabled: true },
+      { id: "perplexity", enabled: false },
+    ]);
+
     const extract = [{ id: "firecrawl", enabled: true }];
     model.mergeKnown(extract, model.EXTRACTOR_IDS, "extract");
     assert.deepStrictEqual(extract, [
@@ -472,7 +479,12 @@ async function main() {
     assert.strictEqual(model.keyStatusFor(false, false), "none");
     assert.strictEqual(model.isConfigured("file"), true);
     assert.strictEqual(model.isConfigured("none"), false);
-    assert.strictEqual(model.keyForProvider("tinyfetch"), "TINYFISH_API_KEY");
+    assert.strictEqual(model.keyForProvider("brave"), "BRAVE_SEARCH_API_KEY");
+    assert.strictEqual(model.keyForProvider("extract.tinyfetch"), "TINYFISH_API_KEY");
+    assert.strictEqual(model.keyForProvider("extract.firecrawl"), "FIRECRAWL_API_KEY");
+    // Bare search ids are managed by OpenCode, even when an extractor shares the name.
+    assert.strictEqual(model.keyForProvider("tinyfetch"), null);
+    assert.strictEqual(model.keyForProvider("firecrawl"), null);
     assert.strictEqual(model.keyForProvider("exa"), null);
     assert.strictEqual(model.providerForKey("TINYFISH_API_KEY"), "tinyfish");
     const summary = model.summarizeLast({
@@ -532,6 +544,38 @@ async function main() {
       model.extractProviderIds({ data: [{ id: "hybrid" }, { id: "brave" }] }),
       ["hybrid", "brave"],
     );
+  });
+
+  await test("model: pause kinds and server versions", () => {
+    const until = Date.now() + 60 * 1000;
+    const summary = model.summarizeLast({
+      version: "0.5.0",
+      mode: "hybrid",
+      ms: 50,
+      search: { used: "exa", paused: [{ id: "firecrawl", until: until, kind: "transient" }] },
+      results: 1,
+      cooldowns: [
+        { id: "extract.firecrawl", until: until, reason: "quota" },
+        { id: "brave", until: until, kind: "something-else" },
+        { id: "tavily", until: until, kind: "transient" },
+        { id: "jina", until: until - 1000 },
+        { id: "tavily", until: until + 5000, kind: "transient" },
+      ],
+    });
+    assert.deepStrictEqual(summary.paused, [
+      { id: "firecrawl", until: until, kind: "transient" },
+      { id: "extract.firecrawl", until: until },
+      { id: "brave", until: until },
+      { id: "tavily", until: until + 5000, kind: "transient" },
+      { id: "jina", until: until - 1000 },
+    ]);
+
+    assert.strictEqual(model.VERSION, "0.5.0");
+    assert.strictEqual(model.serverVersionWarning(null), null);
+    assert.strictEqual(model.serverVersionWarning({ cooldowns: [{ id: "brave", until: until }] }), null);
+    assert.deepStrictEqual(model.serverVersionWarning({ search: { used: "exa" } }), { ran: "" });
+    assert.deepStrictEqual(model.serverVersionWarning({ version: "0.4.3", search: { used: "exa" } }), { ran: "0.4.3" });
+    assert.strictEqual(model.serverVersionWarning({ version: "0.5.0", search: { used: "exa" } }), null);
   });
 
   // Files through the fake Process service.
@@ -596,7 +640,7 @@ async function main() {
     const toml = fs.readFileSync(path.join(__dirname, "..", "plugin.toml"), "utf8");
     assert.ok(toml.includes('id = "hybrid-search"'), toml);
     assert.ok(toml.includes('name = "Hybrid Search"'), toml);
-    assert.ok(toml.includes('version = "0.4.4"'), toml);
+    assert.ok(toml.includes('version = "0.5.0"'), toml);
     assert.ok(toml.includes('contract = "1.22"'), toml);
     assert.ok(toml.includes('capabilities = ["process", "server-write"]'), toml);
   });
@@ -827,17 +871,19 @@ async function main() {
     for (const badge of badges) {
       byKey[badge.props.key] = badge;
       assert.strictEqual(badge.props.variant, "warning");
-      assert.ok(String(badge.props.text).includes("paused until"), badge.props.text);
+      assert.ok(String(badge.props.text).includes("Paused until"), badge.props.text);
     }
     assert.ok(byKey["hs-paused-brave"], "Brave badge");
+    const pausedRows = collect(tree, "settingsRow").filter((row) => String(row.props.id).startsWith("status-paused-"));
+    assert.deepStrictEqual(pausedRows.map((row) => row.props.id), ["status-paused-brave", "status-paused-tavily"], "one row each, so they never overflow");
     assert.ok(byKey["hs-paused-tavily"], "Tavily badge");
     assert.ok(
       byKey["hs-paused-tavily"].props.text.includes("monthDayTime:" + untilTavily),
       "a renewal on another day says which: " + byKey["hs-paused-tavily"].props.text,
     );
     const shown = propStrings(tree).join("\n");
-    assert.ok(shown.includes("Brave"), "provider label in badge");
-    assert.ok(shown.includes("Tavily"), "provider label in badge");
+    assert.ok(shown.includes("Brave"), "provider label in row");
+    assert.ok(shown.includes("Tavily"), "provider label in row");
   });
 
   await test("status: no badges when last.json has no paused providers", async () => {
@@ -865,7 +911,7 @@ async function main() {
       }
     }
     // Dynamic prefixes used in settings.js: provider.<id> and key.<status>.
-    for (const id of ["brave", "claude-agent", "exa", "firecrawl", "jina", "parallel", "tavily", "tinyfish", "tinyfetch"]) {
+    for (const id of ["brave", "claude-agent", "exa", "firecrawl", "jina", "parallel", "perplexity", "tavily", "tinyfish", "tinyfetch"]) {
       used.add("provider." + id);
     }
     for (const status of ["env", "file", "none"]) {

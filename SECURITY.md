@@ -16,7 +16,7 @@ Shared files live in `%USERPROFILE%\.config\opencode\hybrid-search\` on Windows 
 `~/.config/opencode/hybrid-search/` on POSIX systems (or in `$HYBRID_SEARCH_DIR` when that variable is set):
 
 - `config.json` — mode, provider order and limits. No secrets.
-- `secrets.json` — the five keys above. The settings page writes it with user-only permissions (`icacls` on Windows,
+- `secrets.json` — the five keys above. The settings page writes it with user-only permissions (an exact .NET ACL on Windows,
   `chmod 600` on POSIX) and **never reads a value back**: it only ever learns whether a key exists in the environment
   or in the file. Key fields on the page are masked and are never drawn with a value.
 - `last.json` — a summary of the last router search: provider ids, timings and counts only. It never stores the query

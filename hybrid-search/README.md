@@ -25,6 +25,12 @@ The router reuses the search providers already built into OpenCode through `ctx.
 modes where they have one. It adds what OpenCode does not ship by itself: Brave Search (the router calls it directly)
 and four page extractors — Firecrawl, Jina Reader, Tavily Extract and TinyFetch.
 
+OpenCode's own `websearch.provider` setting already accepts `"random"`, which fails over between the providers you
+configured using its own cooldowns ([OpenCode web search docs](https://opencode.ai/docs/websearch/)). Hybrid Search
+does not replace that mechanism or claim it as new: what this plugin adds is a fixed order you choose, page text from
+the first results, Brave, and a settings page. "Hybrid" here means search plus page reading, not keyword plus vector
+search.
+
 - **No second search runtime.** The router delegates; it never calls itself recursively.
 - **No settings file to hand-edit.** The page writes `config.json` on every change, and the server reads it on every
   search, so a change applies to the next search.
@@ -40,8 +46,12 @@ The status in the screenshot above shows eight results from Brave Search, with p
 **Settings › Hybrid Search** is a native page with six sections: **Status**, **Mode**, **Search providers, in order**,
 **Extractors, in order**, **Keys** and **Test**. Every change is saved as soon as you make it. If the server component
 is not installed, the status row says so and tells you to install it and reopen the page; when it is there, the row
-shows Active and a one-line summary of the last router search, plus a warning badge for each paused provider with its
-renewal time and a **Retry now** button. The page reloads its data by itself when you return to it, when the window
+shows Active and a one-line summary of the last router search, plus a row for each paused provider or extractor
+with its renewal time and a **Retry now** button. If `last.json` records a search but its `version` is missing or
+differs from the settings page's version, another row says which server component version ran that search (or that
+it was an older version) and which one the page is, and what to do: update the server component and restart
+OpenCode, or run a test search if you just updated. With the package install both halves update together; with a zip
+or manual install, update the server copy as well. There is no warning when no search has been recorded. The page reloads its data by itself when you return to it, when the window
 comes back after a while (30 seconds or more since the last load) or when the server reconnects; the Refresh button remains for a manual reload. The composer's **+** menu also has **Open
 Hybrid Search settings**, which jumps straight to this page.
 
@@ -54,11 +64,25 @@ fallback and hybrid modes the search list is tried top to bottom until one provi
 each URL is offered to the extractors top to bottom until one returns page text. If a provider reports that its
 quota or credits are exhausted (HTTP 402, quota/credit error codes), the server pauses it automatically until the
 renewal time it reports (one hour when it reports none, 35 days at most). The paused provider keeps its enabled switch and its
-position in the list; lower providers serve meanwhile, and after renewal it is tried again in its original slot. The
-Status section shows each paused provider as a warning badge with its renewal time (and date, when it is not today).
-**Retry now** lifts the pause, for example after topping up your plan; so does replacing the key that ran out. New
-providers OpenCode reports appear in the list, disabled, and are saved with your first change. The extractor section only appears in hybrid mode, with
-**Pages to read** (0–5) and **Max characters** per page.
+position in the list; lower providers serve meanwhile, and after renewal it is tried again in its original slot.
+
+Search providers and extractors pause on their own. A search provider's pause id is its bare id (`firecrawl`); an
+extractor's is `extract.` plus its id (`extract.firecrawl`), so a paused Firecrawl search and a paused Firecrawl
+extractor can be shown at the same time, each on its own row with a **Retry now** button. An extractor row names
+it as the page reader, for example **Firecrawl (page reading)**. **Retry now** writes exactly the pause id shown.
+
+A provider can also get a short pause, marked `kind: "transient"`: after a plain rate limit (for the `Retry-After`
+it reports, 60 seconds when it reports none, one hour at most), a server error, timeout or network failure (2
+minutes), or a rejected key (15 minutes). A short pause only demotes the provider: it is tried last and never blocks
+a search. Extractors pause briefly only for rate limits and rejected keys. Short pauses read in calmer words, for
+example **Temporary failure, tried last until 14:32**, and **Retry now** works for them too; an entry with a
+missing or unknown `kind` is treated as a quota pause.
+
+The Status section shows each pause with its renewal time (and the date, when it is not today). **Retry now** lifts
+the pause, for example after topping up your plan. Saving or deleting one of this plugin's own keys lifts the pauses
+that use that key — Brave and every `extract.*` extractor on that key — but not the OpenCode-managed search provider
+of the same name. New providers OpenCode reports appear in the list, disabled, and are saved with your first change.
+The extractor section only appears in hybrid mode, with **Pages to read** (0–5) and **Max characters** per page.
 
 ### Keys that are never shown
 
@@ -142,6 +166,7 @@ whatever you connected in OpenCode.
 | Tavily (`tavily`) | Search, built into OpenCode | Yes — keyless mode | — (managed by OpenCode) |
 | TinyFish (`tinyfish`) | Search, built into OpenCode | Yes — keyless mode | — (managed by OpenCode) |
 | Parallel (`parallel`) | Search, built into OpenCode | Managed by OpenCode | — (managed by OpenCode) |
+| Perplexity (`perplexity`) | Search, built into OpenCode, listed only while a key is connected there; paid per search | Managed by OpenCode | — (managed by OpenCode) |
 | Firecrawl (`firecrawl`) | Search, built into OpenCode | Managed by OpenCode | — (managed by OpenCode) |
 | Claude Agent (`claude-agent`) | Search, built into OpenCode when connected | No key — uses your Claude Code sign-in | — |
 | Firecrawl (`firecrawl`) | Extractor: scrapes a page to markdown | No | `FIRECRAWL_API_KEY` |
@@ -163,9 +188,9 @@ The two halves meet in one folder — `%USERPROFILE%\.config\opencode\hybrid-sea
 | --- | --- | --- |
 | `config.json` | Settings page (atomic write via a temporary file) | `version`, `mode`, `single`, ordered `search`/`extract` `{id, enabled}` lists, `enrich`, `maxContent`, `timeoutMs`, `maxResults` |
 | `secrets.json` | Settings page (value over stdin, user-only permissions) | Up to five keys: `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY`, `JINA_API_KEY`, `TINYFISH_API_KEY`, `TAVILY_API_KEY` |
-| `last.json` | Server, after each router search | `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried` (plus `search.paused` when a provider was skipped), `extract` counts, `results`, `error`, and `cooldowns` (ids, `until`, reason codes) — never the query, never URLs |
-| `cooldowns.json` | Server, when a provider reports quota/credit exhaustion | Paused provider ids with `until` (renewal timestamp), a short reason code, HTTP status, `recordedAt` and, for this plugin's own keys, a short salted hash that tells whether the key changed — no query, no URLs, no keys |
-| `retry.json` | Settings page, when you select **Retry now** or replace the key of a paused provider | Provider ids with the time their pause was lifted |
+| `last.json` | Server, after each router search | `version` (the server component's version), `at`, `mode`, `query_chars`, `ms`, `search.used`/`search.tried` (plus `search.paused` when a search provider was skipped, entries with `kind: "transient"` for a short pause), `extract` counts (bare extractor ids), `results`, `error`, and `cooldowns` (pause ids, `until`, `kind` when transient, reason codes) — never the query, never URLs |
+| `cooldowns.json` | Server, when a provider or extractor is paused (quota/credits exhausted, or a short pause) | `providers` keyed by pause id — bare search id or `extract.` + extractor id — with `until` (timestamp), `kind: "transient"` for a short pause (quota entries carry no `kind`), a short reason code, HTTP status, `recordedAt` and, for this plugin's own keys, a short salted hash that tells whether the key changed — no query, no URLs, no keys |
+| `retry.json` | Settings page, when you select **Retry now** or save/delete a key that a paused provider or extractor uses | Pause ids (bare search id, or `extract.` + extractor id) with the time their pause was lifted |
 
 ## Installation
 
@@ -314,7 +339,7 @@ the agent prompt saved under `%APPDATA%\rune-opencode\plugin-backups`), then rel
 
 ## Compatibility
 
-- **Contract `1.22`** (`plugin.toml`, id `hybrid-search`, version `0.4.4`). The Rune half is a JavaScript
+- **Contract `1.22`** (`plugin.toml`, id `hybrid-search`, version `0.5.0`). The Rune half is a JavaScript
   (CommonJS) window plugin — `plugin.defineWindow`, a native settings page, no async work in render.
 - **Windows and POSIX.** The settings page writes its files through the host Process service (PowerShell on Windows,
   `sh` elsewhere); the server resolves the shared folder as `~/.config/opencode/hybrid-search/` on every platform
@@ -333,7 +358,7 @@ Full detail: [PRIVACY.md](PRIVACY.md).
 
 | Path | What it is |
 | --- | --- |
-| `plugin.toml` | Manifest: id `hybrid-search`, version `0.4.4`, contract `1.22` |
+| `plugin.toml` | Manifest: id `hybrid-search`, version `0.5.0`, contract `1.22` |
 | `init.js` | Window half entry: registers the settings page |
 | `lib/model.js` | Pure model: config normalization, list moves/toggles, key-name helpers, `last.json` summary |
 | `lib/files.js` | File I/O through the host Process service (PowerShell on Windows, `sh` on POSIX); keys only ever travel on stdin |

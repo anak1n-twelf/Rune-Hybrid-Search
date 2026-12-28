@@ -1,6 +1,7 @@
 // Hybrid Search server tests: node:test, mocked fetch/query, no real network.
 import { after, test } from "node:test"
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,14 +9,17 @@ import {
   DEFAULTS,
   DEFAULT_QUOTA_COOLDOWN_MS,
   MAX_COOLDOWN_MS,
+  VERSION,
   apiKey,
   braveSearch,
   classifyQuotaExhaustion,
+  classifyTransientPause,
   createRouter,
   firecrawlExtract,
   jinaExtract,
   loadConfig,
   normalizeConfig,
+  readCooldowns,
   tavilyExtract,
   tinyfetchExtract,
 } from "../server/core.js"
@@ -676,6 +680,15 @@ function readCooldownsFile() {
   if (!existsSync(file)) return {}
   return JSON.parse(readFileSync(file, "utf8")).providers
 }
+function writeCooldownsFile(providers) {
+  writeJson("cooldowns.json", { version: 1, providers })
+}
+function readLast() {
+  return JSON.parse(readFileSync(join(testDir, "last.json"), "utf8"))
+}
+function legacyKeyMark(id, recordedAt, key) {
+  return createHash("sha256").update(`hybrid-search:${id}:${recordedAt}:${key}`).digest("hex").slice(0, 16)
+}
 
 test("quota cooldown: exhausted firecrawl extractor falls back to jina, then regains priority after reset", async () => {
   freshDir()
@@ -728,13 +741,14 @@ test("quota cooldown: exhausted firecrawl extractor falls back to jina, then reg
     assert.equal(firecrawlCalls, 1)
     assert.equal(jinaCalls, 1)
     let cooldowns = readCooldownsFile()
-    assert.equal(cooldowns.firecrawl.until, resetMs)
-    assert.equal(cooldowns.firecrawl.reason, "insufficient_credits")
-    assert.equal(cooldowns.firecrawl.status, 402)
+    assert.equal(cooldowns.firecrawl, undefined)
+    assert.equal(cooldowns["extract.firecrawl"].until, resetMs)
+    assert.equal(cooldowns["extract.firecrawl"].reason, "insufficient_credits")
+    assert.equal(cooldowns["extract.firecrawl"].status, 402)
     assert.equal(loadConfig().extract[0].enabled, true)
     assert.equal(loadConfig().extract[0].id, "firecrawl")
     let last = JSON.parse(readFileSync(join(testDir, "last.json"), "utf8"))
-    assert.equal(last.cooldowns[0].id, "firecrawl")
+    assert.equal(last.cooldowns[0].id, "extract.firecrawl")
     assert.equal(last.cooldowns[0].until, resetMs)
 
     // While paused, firecrawl is not called at all: jina serves every URL.
@@ -830,7 +844,32 @@ test("quota cooldown: built-in search provider on 402 is skipped until resets_at
   assert.equal(third[0].url, "https://a.example/exa")
 })
 
-test("transient rate limits and server errors do not pause a provider", async () => {
+test("an error that quotes the query is not a quota error because of the query's words", async () => {
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const q = "why is payment required"
+  for (const quoted of [q, encodeURIComponent(q)]) {
+    freshDir()
+    writeConfig(baseConfig({ mode: "fallback", search: [{ id: "tavily", enabled: true }, { id: "exa", enabled: true }] }))
+    const query = async ({ providerID }) => {
+      if (providerID === "tavily") throw new Error(`upstream failed for ${quoted}`)
+      return { data: { results: [{ url: "https://a.example/exa", content: "ok" }] } }
+    }
+    await createRouter({ query, now: () => now }).execute({ query: q })
+    assert.equal(readCooldownsFile().tavily.kind, "transient")
+  }
+  // A short query never erases the status of a real quota error.
+  freshDir()
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "tavily", enabled: true }, { id: "exa", enabled: true }] }))
+  const query = async ({ providerID }) => {
+    if (providerID === "tavily") throw new Error("HTTP 402")
+    return { data: { results: [{ url: "https://a.example/exa", content: "ok" }] } }
+  }
+  await createRouter({ query, now: () => now }).execute({ query: "402" })
+  assert.equal(readCooldownsFile().tavily.kind, undefined)
+  assert.equal(readCooldownsFile().tavily.status, 402)
+})
+
+test("transient 429 demotes a provider instead of blocking it", async () => {
   freshDir()
   writeConfig(
     baseConfig({
@@ -841,18 +880,40 @@ test("transient rate limits and server errors do not pause a provider", async ()
       ],
     }),
   )
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
   const calls = []
+  let tavilyHealthy = false
   const query = async ({ providerID }) => {
     calls.push(providerID)
-    if (providerID === "tavily") throw new Error("429 RATE_LIMITED rate limit exceeded")
+    if (providerID === "tavily") {
+      if (!tavilyHealthy) throw new Error("429 RATE_LIMITED rate limit exceeded")
+      return { data: { results: [{ url: "https://a.example/tavily", content: "tavily-ok" }] } }
+    }
     return { data: { results: [{ url: "https://a.example/exa", content: "ok" }] } }
   }
-  const router = createRouter({ query })
+  const router = createRouter({ query, now: () => now })
   await router.execute({ query: "q1" })
   await router.execute({ query: "q2" })
-  assert.deepEqual(calls, ["tavily", "exa", "tavily", "exa"])
-  assert.deepEqual(readCooldownsFile(), {})
-  assert.equal(existsSync(join(testDir, "cooldowns.json")), false)
+  assert.deepEqual(calls, ["tavily", "exa", "exa"])
+  let cooldowns = readCooldownsFile()
+  assert.deepEqual(cooldowns.tavily, {
+    until: now + 60000,
+    reason: "HTTP 429",
+    status: 429,
+    recordedAt: now,
+    kind: "transient",
+  })
+  let last = readLast()
+  assert.deepEqual(last.search.paused, [{ id: "tavily", until: now + 60000, kind: "transient" }])
+  assert.deepEqual(last.cooldowns, [{ id: "tavily", until: now + 60000, kind: "transient", reason: "HTTP 429" }])
+  // After the pause expires it is tried first again, and its success clears the transient pause.
+  tavilyHealthy = true
+  calls.length = 0
+  const later = createRouter({ query, now: () => now + 60000 })
+  await later.execute({ query: "q3" })
+  assert.deepEqual(calls, ["tavily"])
+  assert.equal(readLast().search.paused, undefined)
+  assert.equal(readLast().cooldowns, undefined)
 })
 
 test("quota cooldown: brave QUOTA_LIMITED uses the longest reset window and pauses the direct brave provider", async () => {
@@ -1120,4 +1181,909 @@ test("each project searches through its own connection, and the plugin package i
   const pkg = JSON.parse(readFileSync(new URL("package.json", server), "utf8"))
   assert.match(pkg.dependencies["@opencode/plugin"], /^\d+\.\d+\.\d+$/)
   assert.ok(readFileSync(new URL("../plugin.toml", server), "utf8").includes(`version = "${pkg.version}"`))
+})
+
+test("VERSION is 0.5.0 and last.json carries it", async () => {
+  freshDir()
+  assert.equal(VERSION, "0.5.0")
+  writeConfig(baseConfig({ mode: "single", single: "exa" }))
+  await createRouter({ query: async () => ({ data: { results: [{ url: "https://a.example/1" }] } }) }).execute({ query: "q" })
+  const last = readLast()
+  assert.equal(last.version, "0.5.0")
+  assert.equal(typeof last.version, "string")
+  const pkg = JSON.parse(readFileSync(new URL("../server/package.json", import.meta.url), "utf8"))
+  assert.equal(pkg.version, VERSION)
+})
+
+test("migration: old extractor pauses become extract.<id>, search pauses stay bare", () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const recordedAt = now - 1000
+  const fcMark = legacyKeyMark("firecrawl", recordedAt, "old-fc")
+  const braveMark = legacyKeyMark("brave", recordedAt, "old-brave")
+  writeCooldownsFile({
+    firecrawl: { until: now + 600000, reason: "insufficient_credits", status: 402, recordedAt, key: fcMark },
+    tavily: { until: now + 600000, reason: "HTTP 402", status: 402, recordedAt },
+    jina: { until: now + 600000, recordedAt, key: "none" },
+    tinyfetch: { until: now + 600000, recordedAt },
+    brave: { until: now + 600000, recordedAt, key: braveMark },
+    exa: { until: now + 600000, recordedAt },
+    "custom.search": { until: now + 600000, recordedAt, key: legacyKeyMark("custom.search", recordedAt, "k") },
+  })
+  const read = readCooldowns()
+  assert.deepEqual(Object.keys(read).sort(), [
+    "brave",
+    "exa",
+    "extract.custom.search",
+    "extract.firecrawl",
+    "extract.jina",
+    "extract.tinyfetch",
+    "tavily",
+  ])
+  assert.equal(read["extract.firecrawl"].until, now + 600000)
+  assert.equal(read["extract.firecrawl"].key, fcMark)
+  assert.equal(read["extract.jina"].key, "none")
+  assert.equal(read.tavily.key, undefined)
+  assert.equal(read.brave.key, braveMark)
+  assert.equal(read.firecrawl, undefined)
+})
+
+test("migration: an existing extract.<id> entry wins only when it lasts longer", () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const recordedAt = now - 1000
+  const fcMark = legacyKeyMark("firecrawl", recordedAt, "old-fc")
+  const bare = { until: now + 1000, reason: "insufficient_credits", status: 402, recordedAt, key: fcMark }
+  const prefixed = { until: now + 9000, reason: "HTTP 402", status: 402, recordedAt }
+  writeCooldownsFile({ firecrawl: bare, "extract.firecrawl": prefixed })
+  assert.equal(readCooldowns()["extract.firecrawl"].until, now + 9000)
+  assert.equal(readCooldowns()["extract.firecrawl"].key, undefined)
+  writeCooldownsFile({ firecrawl: { ...bare, until: now + 10000 }, "extract.firecrawl": prefixed })
+  assert.equal(readCooldowns()["extract.firecrawl"].until, now + 10000)
+  assert.equal(readCooldowns()["extract.firecrawl"].key, fcMark)
+})
+
+test("migration: legacy bare key mark still verifies, and a bare retry lifts the migrated pause", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "old-fc"
+  try {
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    const recordedAt = now - 1000
+    const legacy = {
+      until: now + 600000,
+      reason: "insufficient_credits",
+      status: 402,
+      recordedAt,
+      key: legacyKeyMark("firecrawl", recordedAt, "old-fc"),
+    }
+    writeCooldownsFile({ firecrawl: legacy })
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "firecrawl", enabled: true }, { id: "jina", enabled: true }],
+      enrich: 1,
+    }))
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    const { fetchImpl, calls } = makeFetch(async (call) => {
+      if (call.url.includes("api.firecrawl.dev")) return fakeResponse({ data: { markdown: "fc-body" } })
+      if (call.url.includes("r.jina.ai")) return fakeResponse({ data: { content: "jina-body" } })
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const fcCalls = () => calls.filter((c) => c.url.includes("api.firecrawl.dev")).length
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].content, "jina-body")
+    assert.equal(fcCalls(), 0)
+    // A retry recorded under the old bare id lifts it.
+    writeJson("retry.json", { version: 1, providers: { firecrawl: now - 500 } })
+    calls.length = 0
+    const second = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q2" })
+    assert.equal(second[0].content, "fc-body")
+    assert.equal(fcCalls(), 1)
+    // Without the retry, a changed key lifts a migrated pause whose mark was hashed with the bare id.
+    writeJson("retry.json", { version: 1, providers: {} })
+    writeCooldownsFile({ firecrawl: legacy })
+    calls.length = 0
+    const third = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q3" })
+    assert.equal(third[0].content, "jina-body")
+    assert.equal(fcCalls(), 0)
+    process.env.FIRECRAWL_API_KEY = "new-fc"
+    calls.length = 0
+    const fourth = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q4" })
+    assert.equal(fourth[0].content, "fc-body")
+    assert.equal(fcCalls(), 1)
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("extractor quota pause is keyed and a changed key lifts it", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "old-fc"
+  try {
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "firecrawl", enabled: true }, { id: "jina", enabled: true }],
+      enrich: 1,
+    }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    let fcRequests = 0
+    const { fetchImpl } = makeFetch(async (call) => {
+      if (call.url.includes("api.firecrawl.dev")) {
+        fcRequests += 1
+        if (header(call.opts, "authorization") === "Bearer old-fc") {
+          return fakeResponse({ success: false, code: "insufficient_credits", error: "Insufficient credits" }, { status: 402 })
+        }
+        return fakeResponse({ data: { markdown: "fc-body" } })
+      }
+      if (call.url.includes("r.jina.ai")) return fakeResponse({ data: { content: "jina-body" } })
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].content, "jina-body")
+    assert.equal(fcRequests, 1)
+    const cooldowns = readCooldownsFile()
+    assert.equal(cooldowns["extract.firecrawl"].status, 402)
+    assert.match(cooldowns["extract.firecrawl"].key, /^[0-9a-f]{16}$/)
+    assert.ok(!readFileSync(join(testDir, "cooldowns.json"), "utf8").includes("old-fc"))
+    const second = await createRouter({ query, fetchImpl, now: () => now + 1000 }).execute({ query: "q2" })
+    assert.equal(second[0].content, "jina-body")
+    assert.equal(fcRequests, 1)
+    process.env.FIRECRAWL_API_KEY = "new-fc"
+    const third = await createRouter({ query, fetchImpl, now: () => now + 2000 }).execute({ query: "q3" })
+    assert.equal(third[0].content, "fc-body")
+    assert.equal(fcRequests, 2)
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("search and extractor pauses for firecrawl are separate", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "fc-test"
+  try {
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "firecrawl", enabled: true }, { id: "jina", enabled: true }],
+      enrich: 1,
+    }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    const { fetchImpl, calls } = makeFetch(async (call) => {
+      if (call.url.includes("api.firecrawl.dev")) {
+        return fakeResponse({ success: false, code: "insufficient_credits", error: "Insufficient credits" }, { status: 402 })
+      }
+      if (call.url.includes("r.jina.ai")) return fakeResponse({ data: { content: "jina-body" } })
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].content, "jina-body")
+    const cooldowns = readCooldownsFile()
+    assert.ok(cooldowns["extract.firecrawl"])
+    assert.equal(cooldowns.firecrawl, undefined)
+    // The firecrawl search provider goes through OpenCode and is not paused by the extractor's quota.
+    writeConfig(baseConfig({
+      mode: "fallback",
+      search: [{ id: "firecrawl", enabled: true }, { id: "exa", enabled: true }],
+    }))
+    const searchCalls = []
+    const searchQuery = async ({ providerID }) => {
+      searchCalls.push(providerID)
+      return { data: { results: [{ url: "https://a.example/from-search", content: "ok" }] } }
+    }
+    const rows = await createRouter({ query: searchQuery, fetchImpl, now: () => now }).execute({ query: "q2" })
+    assert.equal(rows[0].url, "https://a.example/from-search")
+    assert.deepEqual(searchCalls, ["firecrawl"])
+    assert.equal(calls.filter((c) => c.url.includes("r.jina.ai")).length, 1)
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("a search pause on firecrawl does not stop the firecrawl extractor", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "fc-test"
+  try {
+    writeConfig(baseConfig({ mode: "fallback", search: [{ id: "firecrawl", enabled: true }, { id: "exa", enabled: true }] }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    const failing = async ({ providerID }) => {
+      if (providerID === "firecrawl") throw new Error('402 Payment Required: {"code":"insufficient_credits"}')
+      return { data: { results: [{ url: "https://a.example/exa" }] } }
+    }
+    await createRouter({ query: failing, now: () => now }).execute({ query: "q1" })
+    const paused = readCooldownsFile()
+    assert.equal(paused.firecrawl.kind, undefined)
+    assert.equal(paused["extract.firecrawl"], undefined)
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "firecrawl", enabled: true }, { id: "jina", enabled: true }],
+      enrich: 1,
+    }))
+    const { fetchImpl, calls } = makeFetch(async (call) => {
+      if (call.url.includes("api.firecrawl.dev")) return fakeResponse({ data: { markdown: "fc-body" } })
+      if (call.url.includes("r.jina.ai")) return fakeResponse({ data: { content: "jina-body" } })
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    const rows = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q2" })
+    assert.equal(rows[0].content, "fc-body")
+    assert.equal(calls.filter((c) => c.url.includes("r.jina.ai")).length, 0)
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("transient pause classification: durations, caps and no-pause cases", () => {
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const t = (failure, id = "exa") => classifyTransientPause(id, failure, now)
+  const at = (failure, id) => t(failure, id)?.until - now
+  // 429 without quota: Retry-After seconds or HTTP date, else 60 s, clamped to [1 s, 1 h].
+  assert.equal(at({ status: 429, headers: { "retry-after": "7" } }), 7000)
+  assert.equal(at({ status: 429, headers: { "Retry-After": new Date(now + 120000).toUTCString() } }), 120000)
+  assert.equal(at({ status: 429 }), 60000)
+  assert.equal(at({ status: 429, headers: { "retry-after": "soon" } }), 60000)
+  assert.equal(at({ status: 429, headers: { "retry-after": "0" } }), 1000)
+  assert.equal(at({ status: 429, headers: { "retry-after": new Date(now - 5000).toUTCString() } }), 1000)
+  assert.equal(at({ status: 429, headers: { "retry-after": "99999" } }), 3600000)
+  assert.equal(at({ status: 429, headers: { "retry-after": new Date(now + 2 * 3600000).toUTCString() } }), 3600000)
+  // A leading status in a provider message counts; an explicit HTTP status in prose does too.
+  assert.equal(at({ message: "429 RATE_LIMITED rate limit exceeded" }), 60000)
+  assert.equal(at({ message: "StatusCode error (429 POST https://api.example)" }), 60000)
+  assert.equal(at({ message: "timed out after 25000ms" }), 120000)
+  assert.equal(at({ message: "fetch failed" }), 120000)
+  assert.equal(at({ message: "something odd" }), 120000)
+  for (const status of [408, 500, 502, 503, 599]) {
+    const entry = t({ status })
+    assert.equal(entry.kind, "transient")
+    assert.equal(entry.until, now + 120000)
+    assert.equal(entry.reason, `HTTP ${status}`)
+  }
+  // Auth: 15 min for search providers (401 or 403) and for extractors only on 401.
+  assert.equal(at({ status: 401 }), 900000)
+  assert.equal(at({ status: 403 }), 900000)
+  assert.equal(at({ status: 401 }, "extract.firecrawl"), 900000)
+  assert.equal(t({ status: 403 }, "extract.firecrawl"), null)
+  // Extractors ignore the page's own failures: timeouts, 5xx, 408 and unclassifiable errors.
+  for (const failure of [{ status: 500 }, { status: 503 }, { status: 408 }, { message: "timed out after 25000ms" }, { message: "fetch failed" }, { status: 404 }]) {
+    assert.equal(t(failure, "extract.jina"), null)
+  }
+  assert.equal(at({ status: 429, headers: { "retry-after": "5" } }, "extract.jina"), 5000)
+  assert.equal(at({ status: 429 }, "extract.jina"), 60000)
+  // No pause for query-dependent codes or errors before any request was made.
+  for (const status of [400, 404, 422]) assert.equal(t({ status }), null)
+  for (const message of ["BRAVE_SEARCH_API_KEY is not configured", "websearch query is not available", "fetch is not available"]) {
+    assert.equal(t({ message }), null)
+  }
+  // A 422 that mentions quota is still a query error, not a quota pause.
+  assert.equal(classifyQuotaExhaustion("exa", { status: 422, message: "quota exceeded" }, now), null)
+})
+
+test("demotion: transiently paused providers are skipped first and tried in order only when nothing returned results", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const later = now + 60000
+  writeCooldownsFile({
+    exa: { until: later, recordedAt: now, kind: "transient" },
+    tavily: { until: later, recordedAt: now, kind: "transient" },
+    perplexity: { until: later, recordedAt: now, kind: "transient" },
+  })
+  writeConfig(baseConfig({
+    mode: "fallback",
+    search: [
+      { id: "exa", enabled: true },
+      { id: "tavily", enabled: true },
+      { id: "perplexity", enabled: true },
+    ],
+  }))
+  const calls = []
+  const query = async ({ providerID }) => {
+    calls.push(providerID)
+    if (providerID === "exa") throw Object.assign(new Error("boom"), { status: 500 })
+    if (providerID === "tavily") return { data: { results: [{ url: "https://a.example/tavily", content: "ok" }] } }
+    return { data: { results: [{ url: "https://a.example/perplexity", content: "ok" }] } }
+  }
+  const rows = await createRouter({ query, now: () => now + 1000 }).execute({ query: "q" })
+  assert.equal(rows[0].url, "https://a.example/tavily")
+  assert.deepEqual(calls, ["exa", "tavily"])
+  const cooldowns = readCooldownsFile()
+  assert.equal(cooldowns.exa.kind, "transient")
+  assert.equal(cooldowns.exa.until, now + 1000 + 120000)
+  assert.equal(cooldowns.tavily, undefined)
+  assert.equal(cooldowns.perplexity.kind, "transient")
+  const last = readLast()
+  assert.deepEqual(last.search.tried.map((t) => t.id), ["exa", "tavily"])
+  assert.deepEqual(last.search.paused, [{ id: "perplexity", until: later, kind: "transient" }])
+})
+
+test("demotion: when every provider is transiently paused and all fail, each is tried once and the error names them", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeCooldownsFile({
+    exa: { until: now + 60000, recordedAt: now, kind: "transient" },
+    tavily: { until: now + 60000, recordedAt: now, kind: "transient" },
+  })
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }, { id: "tavily", enabled: true }] }))
+  const calls = []
+  const query = async ({ providerID }) => {
+    calls.push(providerID)
+    throw Object.assign(new Error("private provider text marker"), { status: 503 })
+  }
+  await assert.rejects(createRouter({ query, now: () => now }).execute({ query: "q" }), (err) => {
+    assert.match(err.message, /exa: provider request failed/)
+    assert.match(err.message, /tavily: provider request failed/)
+    assert.doesNotMatch(err.message, /private provider text marker/)
+    return true
+  })
+  assert.deepEqual(calls, ["exa", "tavily"])
+  const last = readLast()
+  assert.equal(last.search.paused, undefined)
+  assert.deepEqual(last.search.tried.map((t) => [t.id, t.ok]), [["exa", false], ["tavily", false]])
+  const cooldowns = readCooldownsFile()
+  assert.equal(cooldowns.exa.until, now + 120000)
+  assert.equal(cooldowns.tavily.until, now + 120000)
+})
+
+test("a transiently paused provider is retried after zero results, and its success clears the pause", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeCooldownsFile({ tavily: { until: now + 60000, recordedAt: now, kind: "transient" } })
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "tavily", enabled: true }, { id: "exa", enabled: true }] }))
+  const calls = []
+  const query = async ({ providerID }) => {
+    calls.push(providerID)
+    if (providerID === "tavily") return { data: { results: [{ url: "https://a.example/tavily", content: "back" }] } }
+    return { data: { results: [] } }
+  }
+  const rows = await createRouter({ query, now: () => now }).execute({ query: "q" })
+  assert.equal(rows[0].url, "https://a.example/tavily")
+  assert.deepEqual(calls, ["exa", "tavily"])
+  assert.equal(readCooldownsFile().tavily, undefined)
+  assert.equal(readLast().search.used, "tavily")
+})
+
+test("a transient pause never replaces or shortens an active quota pause", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const resetIso = "2026-12-14T21:05:00.000Z"
+  const resetMs = Date.parse(resetIso)
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }] }))
+  let quotaRecorded
+  const quotaDone = new Promise((resolve) => (quotaRecorded = resolve))
+  const quotaRouter = createRouter({
+    query: async () => {
+      throw new Error(`HTTP 402 insufficient credits resets_at ${resetIso}`)
+    },
+    now: () => now,
+    writeLast: async () => quotaRecorded(),
+  })
+  const transientRouter = createRouter({
+    query: async () => {
+      await quotaDone
+      throw Object.assign(new Error("rate limited"), { status: 429, headers: { "retry-after": "3600" } })
+    },
+    now: () => now,
+  })
+  await Promise.allSettled([quotaRouter.execute({ query: "q1" }), transientRouter.execute({ query: "q2" })])
+  const cooldowns = readCooldownsFile()
+  assert.equal(cooldowns.exa.until, resetMs)
+  assert.equal(cooldowns.exa.reason, "HTTP 402")
+  assert.equal(cooldowns.exa.status, 402)
+  assert.equal(cooldowns.exa.kind, undefined)
+})
+
+test("a quota failure replaces a transient pause", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const resetIso = "2026-12-14T21:05:00.000Z"
+  writeCooldownsFile({ exa: { until: now + 3600000, recordedAt: now, kind: "transient", reason: "HTTP 429", status: 429 } })
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }] }))
+  const query = async () => {
+    throw new Error(`HTTP 402 insufficient credits resets_at ${resetIso}`)
+  }
+  await assert.rejects(createRouter({ query, now: () => now }).execute({ query: "q" }), /provider request failed/)
+  const cooldowns = readCooldownsFile()
+  assert.equal(cooldowns.exa.kind, undefined)
+  assert.equal(cooldowns.exa.status, 402)
+  assert.equal(cooldowns.exa.until, Date.parse(resetIso))
+})
+
+test("single mode tries a transiently paused provider and does not fall back for a transient failure", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeCooldownsFile({ exa: { until: now + 60000, recordedAt: now, kind: "transient" } })
+  writeConfig(baseConfig({
+    mode: "single",
+    single: "exa",
+    search: [{ id: "exa", enabled: true }, { id: "tavily", enabled: true }],
+  }))
+  const calls = []
+  const healthy = async ({ providerID }) => {
+    calls.push(providerID)
+    return { data: { results: [{ url: `https://a.example/${providerID}`, content: "ok" }] } }
+  }
+  const rows = await createRouter({ query: healthy, now: () => now }).execute({ query: "q1" })
+  assert.equal(rows[0].url, "https://a.example/exa")
+  assert.deepEqual(calls, ["exa"])
+  assert.equal(readCooldownsFile().exa, undefined)
+  writeCooldownsFile({ exa: { until: now + 60000, recordedAt: now, kind: "transient" } })
+  calls.length = 0
+  const failing = async ({ providerID }) => {
+    calls.push(providerID)
+    if (providerID === "exa") throw Object.assign(new Error("down"), { status: 503 })
+    return { data: { results: [{ url: "https://a.example/tavily" }] } }
+  }
+  await assert.rejects(
+    createRouter({ query: failing, now: () => now + 1000 }).execute({ query: "q2" }),
+    /Hybrid search failed: exa: provider request failed/,
+  )
+  assert.deepEqual(calls, ["exa"])
+  const cooldowns = readCooldownsFile()
+  assert.equal(cooldowns.exa.kind, "transient")
+  assert.equal(cooldowns.exa.until, now + 1000 + 120000)
+  const last = readLast()
+  assert.equal(last.search.paused, undefined)
+  assert.equal(last.search.used, null)
+})
+
+test("query-dependent 400/404/422 responses do not pause a provider", async () => {
+  for (const status of [400, 404, 422]) {
+    freshDir()
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }, { id: "tavily", enabled: true }] }))
+    const calls = []
+    const query = async ({ providerID }) => {
+      calls.push(providerID)
+      if (providerID === "exa") {
+        throw Object.assign(new Error("bad request"), { status, bodyText: status === 422 ? "quota exceeded" : undefined })
+      }
+      return { data: { results: [{ url: "https://a.example/tavily" }] } }
+    }
+    const router = createRouter({ query, now: () => now })
+    await router.execute({ query: "q1" })
+    await router.execute({ query: "q2" })
+    assert.deepEqual(calls, ["exa", "tavily", "exa", "tavily"], `status ${status}`)
+    assert.deepEqual(readCooldownsFile(), {})
+    assert.equal(existsSync(join(testDir, "cooldowns.json")), false, `status ${status}`)
+  }
+})
+
+test("a missing key records no pause for brave", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "brave", enabled: true }, { id: "exa", enabled: true }] }))
+  const calls = []
+  const query = async ({ providerID }) => {
+    calls.push(providerID)
+    return { data: { results: [{ url: "https://a.example/exa" }] } }
+  }
+  const { fetchImpl, calls: fetches } = makeFetch(async () => {
+    throw new Error("no network")
+  })
+  const router = createRouter({ query, fetchImpl, now: () => now })
+  await router.execute({ query: "q1" })
+  await router.execute({ query: "q2" })
+  assert.equal(fetches.length, 0)
+  assert.deepEqual(calls, ["exa", "exa"])
+  assert.equal(existsSync(join(testDir, "cooldowns.json")), false)
+})
+
+test("a missing query function records no pause", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }, { id: "tavily", enabled: true }] }))
+  const router = createRouter({ now: () => now })
+  await assert.rejects(router.execute({ query: "q1" }), /websearch query is not available/)
+  await assert.rejects(router.execute({ query: "q2" }), /websearch query is not available/)
+  assert.equal(existsSync(join(testDir, "cooldowns.json")), false)
+  assert.deepEqual(readLast().search.tried.map((t) => t.id), ["exa", "tavily"])
+})
+
+test("zero results record no pause", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }, { id: "tavily", enabled: true }] }))
+  const calls = []
+  const query = async ({ providerID }) => {
+    calls.push(providerID)
+    if (providerID === "exa") return { data: { results: [] } }
+    return { data: { results: [{ url: "https://a.example/tavily" }] } }
+  }
+  const router = createRouter({ query, now: () => now })
+  await router.execute({ query: "q1" })
+  await router.execute({ query: "q2" })
+  assert.deepEqual(calls, ["exa", "tavily", "exa", "tavily"])
+  assert.equal(existsSync(join(testDir, "cooldowns.json")), false)
+})
+
+test("a search cancelled after a provider error records no pause", async () => {
+  freshDir()
+  writeConfig(baseConfig({ search: [{ id: "exa", enabled: true }] }))
+  const controller = new AbortController()
+  const query = async () => {
+    controller.abort()
+    throw Object.assign(new Error("rate limited"), { status: 429 })
+  }
+  await assert.rejects(createRouter({ query }).execute({ query: "q" }, { signal: controller.signal }), /cancelled/)
+  assert.equal(existsSync(join(testDir, "cooldowns.json")), false)
+  assert.equal(existsSync(join(testDir, "last.json")), false)
+})
+
+test("transient brave auth errors carry a key mark and a new key lifts the pause", async () => {
+  freshDir()
+  process.env.BRAVE_SEARCH_API_KEY = "old-brave-key"
+  try {
+    writeConfig(baseConfig({ mode: "fallback", search: [{ id: "brave", enabled: true }, { id: "exa", enabled: true }] }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    const tokens = []
+    const { fetchImpl } = makeFetch(async (call) => {
+      const token = header(call.opts, "x-subscription-token")
+      tokens.push(token)
+      if (token === "old-brave-key") return fakeResponse({ error: { code: "UNAUTHORIZED" } }, { status: 401 })
+      return fakeResponse(braveBody([{ url: "https://a.example/brave", title: "B" }]))
+    })
+    const query = async () => ({ data: { results: [{ url: "https://a.example/exa", content: "exa" }] } })
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].url, "https://a.example/exa")
+    const cooldowns = readCooldownsFile()
+    assert.equal(cooldowns.brave.kind, "transient")
+    assert.equal(cooldowns.brave.until, now + 900000)
+    assert.equal(cooldowns.brave.status, 401)
+    assert.match(cooldowns.brave.key, /^[0-9a-f]{16}$/)
+    assert.ok(!readFileSync(join(testDir, "cooldowns.json"), "utf8").includes("old-brave-key"))
+    const second = await createRouter({ query, fetchImpl, now: () => now + 1000 }).execute({ query: "q2" })
+    assert.equal(second[0].url, "https://a.example/exa")
+    assert.deepEqual(tokens, ["old-brave-key"])
+    assert.deepEqual(readLast().search.paused, [{ id: "brave", until: now + 900000, kind: "transient" }])
+    process.env.BRAVE_SEARCH_API_KEY = "new-brave-key"
+    const third = await createRouter({ query, fetchImpl, now: () => now + 2000 }).execute({ query: "q3" })
+    assert.equal(third[0].url, "https://a.example/brave")
+    assert.deepEqual(tokens, ["old-brave-key", "new-brave-key"])
+    assert.equal(readLast().search.used, "brave")
+  } finally {
+    delete process.env.BRAVE_SEARCH_API_KEY
+  }
+})
+
+test("a non-brave 403 search pause lasts 15 minutes and has no key mark", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }] }))
+  const query = async () => {
+    throw Object.assign(new Error("forbidden"), { status: 403 })
+  }
+  await assert.rejects(createRouter({ query, now: () => now }).execute({ query: "q" }), /provider request failed/)
+  const cooldowns = readCooldownsFile()
+  assert.equal(cooldowns.exa.kind, "transient")
+  assert.equal(cooldowns.exa.until, now + 900000)
+  assert.equal(cooldowns.exa.status, 403)
+  assert.equal(cooldowns.exa.key, undefined)
+})
+
+test("braveExecute tries a transiently paused brave, records transient failures and clears them on success", async () => {
+  freshDir()
+  process.env.BRAVE_SEARCH_API_KEY = "test-brave-key"
+  try {
+    writeConfig(baseConfig({ mode: "hybrid" }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    writeCooldownsFile({ brave: { until: now + 1000, recordedAt: now, kind: "transient" } })
+    const { fetchImpl, calls } = makeFetch(async (call, n) => {
+      if (n === 1) return fakeResponse({ error: { code: "RATE_LIMITED" } }, { status: 429, headers: { "retry-after": "12" } })
+      return fakeResponse(braveBody([{ url: "https://a.example/brave", description: "brave-body" }]))
+    })
+    const router = createRouter({ query: async () => [], fetchImpl, now: () => now })
+    await assert.rejects(router.braveExecute({ query: "q1" }), /Brave Search HTTP 429/)
+    assert.equal(calls.length, 1)
+    let cooldowns = readCooldownsFile()
+    assert.equal(cooldowns.brave.kind, "transient")
+    assert.equal(cooldowns.brave.until, now + 12000)
+    assert.equal(cooldowns.brave.status, 429)
+    assert.equal(cooldowns.brave.key, undefined)
+    // Still transiently paused: tried again directly, succeeds and clears the pause.
+    const rows = await router.braveExecute({ query: "q2" })
+    assert.equal(rows[0].url, "https://a.example/brave")
+    assert.equal(calls.length, 2)
+    cooldowns = readCooldownsFile()
+    assert.equal(cooldowns.brave, undefined)
+    // A quota pause still refuses without touching the network.
+    writeCooldownsFile({ brave: { until: now + 600000, reason: "QUOTA_LIMITED", status: 429, recordedAt: now } })
+    await assert.rejects(router.braveExecute({ query: "q3" }), /quota exhausted/)
+    assert.equal(calls.length, 2)
+  } finally {
+    delete process.env.BRAVE_SEARCH_API_KEY
+  }
+})
+
+test("extractor transient pauses: 401 is keyed and demotes the extractor to last, not out", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "old-fc"
+  try {
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "firecrawl", enabled: true }, { id: "jina", enabled: true }],
+      enrich: 1,
+    }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    let jinaStatus = 200
+    let firecrawlOk = false
+    const fcCalls = []
+    const jinaCalls = []
+    const { fetchImpl } = makeFetch(async (call) => {
+      if (call.url.includes("api.firecrawl.dev")) {
+        fcCalls.push(header(call.opts, "authorization"))
+        if (!firecrawlOk) return fakeResponse({ error: "unauthorized" }, { status: 401 })
+        return fakeResponse({ data: { markdown: "fc-body" } })
+      }
+      if (call.url.includes("r.jina.ai")) {
+        jinaCalls.push(call.url)
+        if (jinaStatus !== 200) return fakeResponse({ error: "forbidden" }, { status: jinaStatus })
+        return fakeResponse({ data: { content: "jina-body" } })
+      }
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].content, "jina-body")
+    assert.equal(fcCalls.length, 1)
+    assert.equal(jinaCalls.length, 1)
+    let cooldowns = readCooldownsFile()
+    assert.equal(cooldowns["extract.firecrawl"].kind, "transient")
+    assert.equal(cooldowns["extract.firecrawl"].until, now + 900000)
+    assert.equal(cooldowns["extract.firecrawl"].status, 401)
+    assert.match(cooldowns["extract.firecrawl"].key, /^[0-9a-f]{16}$/)
+    // Next search: firecrawl is demoted behind jina; jina's 403 is not paused; firecrawl is still tried last and clears.
+    firecrawlOk = true
+    jinaStatus = 403
+    const second = await createRouter({ query, fetchImpl, now: () => now + 1000 }).execute({ query: "q2" })
+    assert.equal(second[0].content, "fc-body")
+    assert.equal(jinaCalls.length, 2)
+    assert.equal(fcCalls.length, 2)
+    cooldowns = readCooldownsFile()
+    assert.equal(cooldowns["extract.firecrawl"], undefined)
+    assert.equal(cooldowns["extract.jina"], undefined)
+    assert.deepEqual(readLast().extract, [{ id: "jina", ok: 0, fail: 1 }, { id: "firecrawl", ok: 1, fail: 0 }])
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("an extractor 401 pause ends when its key changes", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "old-fc"
+  try {
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "firecrawl", enabled: true }, { id: "jina", enabled: true }],
+      enrich: 1,
+    }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    let firecrawlOk = false
+    const called = []
+    const { fetchImpl } = makeFetch(async (call) => {
+      if (call.url.includes("api.firecrawl.dev")) {
+        called.push("firecrawl")
+        if (!firecrawlOk) return fakeResponse({ error: "unauthorized" }, { status: 401 })
+        return fakeResponse({ data: { markdown: "fc-body" } })
+      }
+      if (call.url.includes("r.jina.ai")) {
+        called.push("jina")
+        return fakeResponse({ data: { content: "jina-body" } })
+      }
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].content, "jina-body")
+    assert.deepEqual(called, ["firecrawl", "jina"])
+    firecrawlOk = true
+    process.env.FIRECRAWL_API_KEY = "new-fc"
+    called.length = 0
+    const second = await createRouter({ query, fetchImpl, now: () => now + 1000 }).execute({ query: "q2" })
+    assert.equal(second[0].content, "fc-body")
+    assert.deepEqual(called, ["firecrawl"])
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("an extractor 429 uses the rate-limit rule and is demoted behind the other extractors", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "fc-test"
+  try {
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "jina", enabled: true }, { id: "firecrawl", enabled: true }],
+      enrich: 1,
+    }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    let jinaHealthy = false
+    const calls = []
+    const { fetchImpl } = makeFetch(async (call) => {
+      if (call.url.includes("r.jina.ai")) {
+        calls.push("jina")
+        if (!jinaHealthy) return fakeResponse({ error: "rate limited" }, { status: 429, headers: { "retry-after": "5" } })
+        return fakeResponse({ data: { content: "jina-body" } })
+      }
+      if (call.url.includes("api.firecrawl.dev")) {
+        calls.push("firecrawl")
+        return fakeResponse({ data: { markdown: "fc-body" } })
+      }
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const query = async () => ({ results: [{ url: "https://a.example/1", title: "One" }] })
+    const first = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q1" })
+    assert.equal(first[0].content, "fc-body")
+    assert.deepEqual(calls, ["jina", "firecrawl"])
+    const cooldowns = readCooldownsFile()
+    assert.equal(cooldowns["extract.jina"].kind, "transient")
+    assert.equal(cooldowns["extract.jina"].until, now + 5000)
+    assert.equal(cooldowns["extract.jina"].status, 429)
+    assert.equal(cooldowns["extract.jina"].reason, "HTTP 429")
+    assert.equal(cooldowns["extract.jina"].key, undefined)
+    // Next search: jina is transiently paused, so firecrawl is tried first and serves the row.
+    jinaHealthy = true
+    calls.length = 0
+    const second = await createRouter({ query, fetchImpl, now: () => now + 1000 }).execute({ query: "q2" })
+    assert.equal(second[0].content, "fc-body")
+    assert.deepEqual(calls, ["firecrawl"])
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("extractors: a pause recorded by one URL applies to the other URLs in the same batch", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "fc-test"
+  try {
+    writeConfig(baseConfig({
+      mode: "hybrid",
+      search: [{ id: "exa", enabled: true }],
+      extract: [{ id: "jina", enabled: true }, { id: "firecrawl", enabled: true }],
+      enrich: 2,
+    }))
+    const now = Date.parse("2026-12-14T21:00:00.000Z")
+    let releaseSlowJina
+    const slowJina = new Promise((resolve) => (releaseSlowJina = resolve))
+    let firecrawlCalls = 0
+    let jinaCalls = 0
+    const { fetchImpl } = makeFetch(async (call) => {
+      if (call.url.includes("r.jina.ai")) {
+        jinaCalls += 1
+        if (call.url.includes("a.example/2")) return slowJina
+        return fakeResponse({ error: "forbidden" }, { status: 403 })
+      }
+      if (call.url.includes("api.firecrawl.dev")) {
+        firecrawlCalls += 1
+        let tries = 0
+        const release = () => {
+          let written = false
+          try {
+            written = readFileSync(join(testDir, "cooldowns.json"), "utf8").includes("extract.firecrawl")
+          } catch { /* not written yet */ }
+          if (written || ++tries > 200) releaseSlowJina(fakeResponse({ error: "forbidden" }, { status: 403 }))
+          else setTimeout(release, 5)
+        }
+        setTimeout(release, 0)
+        return fakeResponse({ success: false, code: "insufficient_credits", error: "Insufficient credits" }, { status: 402 })
+      }
+      throw new Error(`unexpected fetch ${call.url}`)
+    })
+    const query = async () => ({
+      results: [
+        { url: "https://a.example/1", title: "One", content: "orig-1" },
+        { url: "https://a.example/2", title: "Two", content: "orig-2" },
+      ],
+    })
+    const rows = await createRouter({ query, fetchImpl, now: () => now }).execute({ query: "q" })
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].content, "orig-1")
+    assert.equal(rows[1].content, "orig-2")
+    assert.equal(jinaCalls, 2)
+    assert.equal(firecrawlCalls, 1)
+    const cooldowns = readCooldownsFile()
+    assert.equal(cooldowns["extract.firecrawl"].status, 402)
+    assert.deepEqual(readLast().extract, [{ id: "jina", ok: 0, fail: 2 }, { id: "firecrawl", ok: 0, fail: 1 }])
+  } finally {
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("two concurrent searches keep each other's transient pauses", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  const search = (id) => ({ config: baseConfig({ search: [{ id, enabled: true }] }) })
+  let release
+  const both = new Promise((resolve) => (release = resolve))
+  let waiting = 0
+  const query = async () => {
+    if (++waiting === 2) release()
+    await both
+    throw Object.assign(new Error("rate limited"), { status: 429, headers: { "retry-after": "30" } })
+  }
+  await Promise.allSettled(
+    ["exa", "tavily"].map((id) => createRouter({ ...search(id), query, now: () => now }).execute({ query: "q" })),
+  )
+  const cooldowns = readCooldownsFile()
+  assert.deepEqual(Object.keys(cooldowns).sort(), ["exa", "tavily"])
+  assert.equal(cooldowns.exa.kind, "transient")
+  assert.equal(cooldowns.exa.until, now + 30000)
+  assert.equal(cooldowns.tavily.kind, "transient")
+  assert.equal(cooldowns.tavily.until, now + 30000)
+})
+
+test("transient pause files and errors never contain the query, URLs or raw provider text", async () => {
+  freshDir()
+  const now = Date.parse("2026-12-14T21:00:00.000Z")
+  writeConfig(baseConfig({ mode: "fallback", search: [{ id: "exa", enabled: true }] }))
+  const secretQuery = "super-secret-query-456"
+  const query = async ({ query: q }) => {
+    throw Object.assign(new Error(`429 rate limited for ${q} https://private.example/secret-path raw-marker`), {
+      status: 429,
+      headers: { "retry-after": "9" },
+    })
+  }
+  await assert.rejects(createRouter({ query, now: () => now }).execute({ query: secretQuery }), (err) => {
+    assert.doesNotMatch(err.message, /super-secret|private\.example|secret-path|raw-marker/)
+    assert.match(err.message, /provider request failed/)
+    return true
+  })
+  for (const file of ["cooldowns.json", "last.json"]) {
+    const raw = readFileSync(join(testDir, file), "utf8")
+    assert.ok(!raw.includes(secretQuery), file)
+    assert.doesNotMatch(raw, /private-marker|private\.example|secret-path|raw-marker/, file)
+  }
+  assert.equal(readCooldownsFile().exa.reason, "HTTP 429")
+})
+
+test("firecrawl stops its 429 retry when the caller cancels", async () => {
+  freshDir()
+  process.env.FIRECRAWL_API_KEY = "fc-test"
+  const original = globalThis.fetch
+  try {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls += 1
+      if (calls === 1) return fakeResponse({}, { status: 429, headers: { "retry-after": "3" } })
+      return fakeResponse({ data: { markdown: "should-not-fetch" } })
+    }
+    const controller = new AbortController()
+    const running = firecrawlExtract("https://a.example/1", controller.signal, 100)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    controller.abort()
+    assert.equal(await running, undefined)
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = original
+    delete process.env.FIRECRAWL_API_KEY
+  }
+})
+
+test("braveExecute never surfaces raw provider or network messages", async () => {
+  freshDir()
+  process.env.BRAVE_SEARCH_API_KEY = "test-brave-key"
+  try {
+    writeConfig(baseConfig({ mode: "hybrid" }))
+    const secretQuery = "brave-secret-query-789"
+    const fetchImpl = async () => {
+      throw new Error(`boom ${secretQuery} https://private.example/secret-path raw-marker`)
+    }
+    const router = createRouter({ query: async () => [], fetchImpl })
+    await assert.rejects(router.braveExecute({ query: secretQuery }), (err) => {
+      assert.match(err.message, /provider request failed/)
+      assert.doesNotMatch(err.message, /brave-secret|private\.example|secret-path|raw-marker/)
+      return true
+    })
+    const cooldowns = readCooldownsFile()
+    assert.equal(cooldowns.brave.kind, "transient")
+    assert.equal(cooldowns.brave.reason, "request failed")
+    const raw = readFileSync(join(testDir, "cooldowns.json"), "utf8")
+    assert.doesNotMatch(raw, /brave-secret|private\.example|secret-path|raw-marker/)
+  } finally {
+    delete process.env.BRAVE_SEARCH_API_KEY
+  }
 })
